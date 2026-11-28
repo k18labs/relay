@@ -88,6 +88,20 @@ fn rejects_a_zero_request_body_limit() {
 }
 
 #[test]
+fn rejects_a_zero_request_body_timeout() {
+    let input = format!("{VALID}\n[limits]\nrequest_body_timeout_ms = 0\n");
+    assert!(Config::parse(&input).is_err());
+}
+
+#[test]
+fn rejects_request_body_timeouts_over_one_hour() {
+    for timeout in [3_600_001, u64::MAX] {
+        let input = format!("{VALID}\n[limits]\nrequest_body_timeout_ms = {timeout}\n");
+        assert!(Config::parse(&input).is_err(), "timeout={timeout}");
+    }
+}
+
+#[test]
 fn accepts_a_bounded_http2_stream_limit() {
     let input = format!("{VALID}\n[limits]\nmax_concurrent_streams_per_connection = 32\n");
     assert!(Config::parse(&input).is_ok());

@@ -35,6 +35,8 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
 
+const H3_BODY_STOP_POLL_TIMEOUT: Duration = Duration::from_secs(1);
+
 use crate::{
     config::{self, Config, Route},
     tls,
@@ -618,6 +620,8 @@ async fn handle_http3_request<S, R, B>(
     B::Error: Into<BoxError>,
 {
     let write_timeout = Duration::from_millis(state.config.limits.downstream_write_timeout_ms);
+    let request_body_deadline =
+        Instant::now() + Duration::from_millis(state.config.limits.request_body_timeout_ms);
     let request_permit = state.request_permits.clone().try_acquire_owned().ok();
     let mut response = match request_permit {
         Some(_) => match forward(request, state.clone(), true).await {
@@ -631,6 +635,7 @@ async fn handle_http3_request<S, R, B>(
         &received_body_bytes,
         state.config.limits.max_body_bytes,
         Duration::from_millis(state.config.limits.body_idle_timeout_ms),
+        request_body_deadline,
     )
     .await
     {
@@ -640,12 +645,12 @@ async fn handle_http3_request<S, R, B>(
         }
         Err(H3BodyDrainError::Stream(error)) => {
             tracing::debug!(error = %error, "HTTP/3 request body drain failed");
-            stop_http3_request_body(&receive_stream);
+            stop_http3_request_body(&receive_stream).await;
             response = simple_response(StatusCode::BAD_REQUEST, false);
         }
         Err(H3BodyDrainError::TimedOut) => {
             tracing::debug!("HTTP/3 request body drain timed out");
-            stop_http3_request_body(&receive_stream);
+            stop_http3_request_body(&receive_stream).await;
             response = simple_response(StatusCode::REQUEST_TIMEOUT, false);
         }
     }
@@ -741,17 +746,22 @@ async fn drain_http3_request_body<S>(
     received_body_bytes: &AtomicUsize,
     max_body_bytes: usize,
     idle_timeout: Duration,
+    total_deadline: Instant,
 ) -> Result<(), H3BodyDrainError>
 where
     S: h3::quic::RecvStream + Send + 'static,
 {
     if received_body_bytes.load(Ordering::Relaxed) > max_body_bytes {
-        stop_http3_request_body(stream);
+        stop_http3_request_body(stream).await;
         return Err(H3BodyDrainError::TooLarge);
     }
     loop {
+        let timeout = idle_timeout.min(total_deadline.saturating_duration_since(Instant::now()));
+        if timeout.is_zero() {
+            return Err(H3BodyDrainError::TimedOut);
+        }
         let data = tokio::time::timeout(
-            idle_timeout,
+            timeout,
             std::future::poll_fn(|cx| {
                 stream
                     .lock()
@@ -765,15 +775,20 @@ where
         if let Some(data) = data {
             let total = record_http3_body_bytes(received_body_bytes, data.remaining());
             if total > max_body_bytes {
-                stop_http3_request_body(stream);
+                stop_http3_request_body(stream).await;
                 return Err(H3BodyDrainError::TooLarge);
             }
             continue;
         }
 
         loop {
+            let timeout =
+                idle_timeout.min(total_deadline.saturating_duration_since(Instant::now()));
+            if timeout.is_zero() {
+                return Err(H3BodyDrainError::TimedOut);
+            }
             let trailers = tokio::time::timeout(
-                idle_timeout,
+                timeout,
                 std::future::poll_fn(|cx| {
                     stream
                         .lock()
@@ -791,7 +806,7 @@ where
     }
 }
 
-fn stop_http3_request_body<S>(stream: &SharedH3ReceiveStream<S>)
+async fn stop_http3_request_body<S>(stream: &SharedH3ReceiveStream<S>)
 where
     S: h3::quic::RecvStream + Send + 'static,
 {
@@ -799,6 +814,25 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+    // Drive h3-quinn's deferred stop after its pending read has been woken.
+    // Discard already-buffered DATA until the adapter reports cancellation,
+    // while yielding so the bound also applies to a stream of ready frames.
+    let _ = tokio::time::timeout(H3_BODY_STOP_POLL_TIMEOUT, async {
+        loop {
+            match std::future::poll_fn(|cx| {
+                stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .poll_recv_data(cx)
+            })
+            .await
+            {
+                Ok(Some(_)) => tokio::task::yield_now().await,
+                Ok(None) | Err(_) => return,
+            }
+        }
+    })
+    .await;
 }
 
 impl<S> H3RequestBody<S> {
@@ -1119,6 +1153,7 @@ where
     let body = DeadlineBody::new(
         limited,
         Duration::from_millis(config.limits.body_idle_timeout_ms),
+        Some(Duration::from_millis(config.limits.request_body_timeout_ms)),
         Some(body_timeout_for_error),
         None,
     )
@@ -1155,6 +1190,7 @@ where
             let body = DeadlineBody::new(
                 limited,
                 Duration::from_millis(config.limits.body_idle_timeout_ms),
+                None,
                 None,
                 request_permit,
             )
@@ -1194,6 +1230,7 @@ struct DeadlineBody<B> {
     inner: Pin<Box<B>>,
     timeout: Duration,
     sleep: Pin<Box<Sleep>>,
+    total_sleep: Option<Pin<Box<Sleep>>>,
     timeout_hit: Option<Arc<AtomicBool>>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -1202,6 +1239,7 @@ impl<B> DeadlineBody<B> {
     fn new(
         inner: B,
         timeout: Duration,
+        total_timeout: Option<Duration>,
         timeout_hit: Option<Arc<AtomicBool>>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Self {
@@ -1209,6 +1247,7 @@ impl<B> DeadlineBody<B> {
             inner: Box::pin(inner),
             timeout,
             sleep: Box::pin(tokio::time::sleep(timeout)),
+            total_sleep: total_timeout.map(|duration| Box::pin(tokio::time::sleep(duration))),
             timeout_hit,
             _permit: permit,
         }
@@ -1231,6 +1270,19 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if this
+            .total_sleep
+            .as_mut()
+            .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
+        {
+            if let Some(flag) = &this.timeout_hit {
+                flag.store(true, Ordering::Relaxed);
+            }
+            return Poll::Ready(Some(Err(Box::new(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request body total timeout",
+            )))));
+        }
         match this.inner.as_mut().poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 this.sleep.as_mut().reset(Instant::now() + this.timeout);

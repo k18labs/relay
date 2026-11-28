@@ -4,6 +4,8 @@ use http::{Uri, uri::Authority};
 use serde::Deserialize;
 use thiserror::Error;
 
+const MAX_REQUEST_BODY_TIMEOUT_MS: u64 = 3_600_000;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("invalid TOML configuration: {0}")]
@@ -64,6 +66,7 @@ pub struct Limits {
     pub connect_timeout_ms: u64,
     pub response_timeout_ms: u64,
     pub body_idle_timeout_ms: u64,
+    pub request_body_timeout_ms: u64,
     pub downstream_write_timeout_ms: u64,
     pub upstream_idle_timeout_ms: u64,
     pub shutdown_timeout_ms: u64,
@@ -84,6 +87,7 @@ impl Default for Limits {
             connect_timeout_ms: 5_000,
             response_timeout_ms: 30_000,
             body_idle_timeout_ms: 30_000,
+            request_body_timeout_ms: 300_000,
             downstream_write_timeout_ms: 30_000,
             upstream_idle_timeout_ms: 30_000,
             shutdown_timeout_ms: 5_000,
@@ -175,6 +179,7 @@ impl Config {
             || self.limits.connect_timeout_ms == 0
             || self.limits.response_timeout_ms == 0
             || self.limits.body_idle_timeout_ms == 0
+            || self.limits.request_body_timeout_ms == 0
             || self.limits.downstream_write_timeout_ms == 0
             || self.limits.upstream_idle_timeout_ms == 0
             || self.limits.shutdown_timeout_ms == 0
@@ -182,6 +187,11 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "configured timeouts must be greater than zero".into(),
             ));
+        }
+        if self.limits.request_body_timeout_ms > MAX_REQUEST_BODY_TIMEOUT_MS {
+            return Err(ConfigError::Invalid(format!(
+                "limits.request_body_timeout_ms must not exceed {MAX_REQUEST_BODY_TIMEOUT_MS}"
+            )));
         }
         if self.limits.max_idle_upstream_per_host > 256 {
             return Err(ConfigError::Invalid(

@@ -748,6 +748,59 @@ async fn ends_a_stalled_response_body_after_the_body_idle_deadline() {
 }
 
 #[tokio::test]
+async fn total_response_body_deadline_cuts_off_trickling_body_and_releases_capacity() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut first, _) = upstream.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let _ = first.read(&mut request).await;
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            if first.write_all(b"x").await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let (mut second, _) = tokio::time::timeout(Duration::from_secs(2), upstream.accept())
+            .await
+            .expect("the proxy did not release request capacity")
+            .unwrap();
+        let mut request = [0; 1024];
+        let _ = second.read(&mut request).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    let relay_addr = relay_with_limits(
+        upstream_addr,
+        "max_concurrent_requests = 1\nbody_idle_timeout_ms = 1000\nresponse_body_timeout_ms = 150",
+    )
+    .await;
+    let started = tokio::time::Instant::now();
+    let first = request(relay_addr, "example.org", "").await;
+    assert!(first.contains("200 OK"), "unexpected response: {first}");
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "a trickling response outlived the total body deadline: {:?}",
+        started.elapsed()
+    );
+
+    let second = request(relay_addr, "example.org", "").await;
+    assert!(second.contains("200 OK"), "unexpected follow-up: {second}");
+    assert!(
+        second.ends_with("ok"),
+        "unexpected follow-up body: {second}"
+    );
+}
+
+#[tokio::test]
 async fn graceful_shutdown_waits_for_active_request_completion() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();

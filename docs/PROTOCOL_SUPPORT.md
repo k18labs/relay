@@ -2,6 +2,8 @@
 
 This table describes the current Relay implementation and the exact interoperability evidence in this repository. It is not a broad compatibility guarantee; repeat external-client checks when updating the toolchain or protocol dependencies.
 
+For all three inbound protocols, upstream response bodies remain streaming and are bounded by a byte cap, an idle timeout, and a total lifetime. The total response-body timeout defaults to one hour and is configurable up to 24 hours; when it expires, the already-started downstream response may be truncated or reset. See [configuration limits](CONFIGURATION.md).
+
 | Protocol | Listener | TLS and negotiation | Evidence | Known limits |
 | --- | --- | --- | --- | --- |
 | HTTP/1.1 | TCP | Plaintext for development, or TLS 1.3 | Raw TCP integration coverage in `tests/proxy.rs`; competitor benchmark clients included curl 8.21.0 | Request bodies are streamed and capped by configured limits. `CONNECT` and protocol upgrades return 501. |

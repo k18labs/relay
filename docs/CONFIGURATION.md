@@ -30,6 +30,7 @@ handshake_timeout_ms = 5000
 connect_timeout_ms = 5000
 response_timeout_ms = 30000
 body_idle_timeout_ms = 30000
+response_body_timeout_ms = 3600000
 request_body_timeout_ms = 300000
 upstream_idle_timeout_ms = 30000
 shutdown_timeout_ms = 5000
@@ -47,4 +48,4 @@ With inbound TLS enabled, Relay negotiates HTTP/1.1 or HTTP/2 over the configure
 
 Route hosts are case-insensitive DNS names or IPv4 literals; a final DNS dot is ignored. Paths are absolute prefixes matched on segment boundaries (`/api` matches `/api/x`, not `/apix`). The longest matching path wins. Duplicate normalized host/path pairs are rejected. Upstreams must be HTTP or HTTPS origins with no credentials, path, or query.
 
-Limits have validated bounds. Bodies stream through Relay and are capped at `max_body_bytes`; connection admission, concurrent requests, TLS handshakes, headers, and idle upstream pooling are bounded. `body_idle_timeout_ms` limits time between body frames; `request_body_timeout_ms` sets the maximum total time for an inbound request body, even when data keeps arriving. Both are in milliseconds and must be nonzero. The total request body timeout defaults to 300000 ms and cannot exceed 3600000 ms. Other connection, response, handshake, and shutdown timeouts are also in milliseconds. The header deadline also limits idle keep-alive connections. See `src/config.rs` for exact supported ranges and defaults.
+Limits have validated bounds. Bodies stream through Relay and are capped at `max_body_bytes`; connection admission, concurrent requests, TLS handshakes, headers, and idle upstream pooling are bounded. `response_timeout_ms` bounds waiting for upstream response headers. `body_idle_timeout_ms` limits time between body frames in either direction. `request_body_timeout_ms` sets the maximum total time for an inbound request body, even when data keeps arriving. `response_body_timeout_ms` sets the maximum total lifetime of an upstream response body, starting when its headers arrive. Both total body limits are in milliseconds and must be nonzero. The request body timeout defaults to 300000 ms and cannot exceed 3600000 ms; the response body timeout defaults to 3600000 ms and cannot exceed 86400000 ms (24 hours). When the response body lifetime expires, Relay terminates the already-started downstream response; clients may observe a truncated body or reset stream. This bounds how long a response can retain request capacity, including a body that keeps sending small chunks. Set a longer value, up to 24 hours, for long downloads or streams; a response lasting longer than that is not supported. The header deadline also limits idle keep-alive connections. See `src/config.rs` for exact supported ranges and defaults.

@@ -1190,7 +1190,9 @@ where
             let body = DeadlineBody::new(
                 limited,
                 Duration::from_millis(config.limits.body_idle_timeout_ms),
-                None,
+                Some(Duration::from_millis(
+                    config.limits.response_body_timeout_ms,
+                )),
                 None,
                 request_permit,
             )
@@ -1233,6 +1235,7 @@ struct DeadlineBody<B> {
     total_sleep: Option<Pin<Box<Sleep>>>,
     timeout_hit: Option<Arc<AtomicBool>>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    done: bool,
 }
 
 impl<B> DeadlineBody<B> {
@@ -1250,6 +1253,7 @@ impl<B> DeadlineBody<B> {
             total_sleep: total_timeout.map(|duration| Box::pin(tokio::time::sleep(duration))),
             timeout_hit,
             _permit: permit,
+            done: false,
         }
     }
 }
@@ -1270,17 +1274,22 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
         if this
             .total_sleep
             .as_mut()
             .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
         {
+            this.done = true;
+            this._permit.take();
             if let Some(flag) = &this.timeout_hit {
                 flag.store(true, Ordering::Relaxed);
             }
             return Poll::Ready(Some(Err(Box::new(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "request body total timeout",
+                "body total timeout",
             )))));
         }
         match this.inner.as_mut().poll_frame(cx) {
@@ -1288,10 +1297,20 @@ where
                 this.sleep.as_mut().reset(Instant::now() + this.timeout);
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(error))) => {
+                this.done = true;
+                this._permit.take();
+                Poll::Ready(Some(Err(error.into())))
+            }
+            Poll::Ready(None) => {
+                this.done = true;
+                this._permit.take();
+                Poll::Ready(None)
+            }
             Poll::Pending => match this.sleep.as_mut().poll(cx) {
                 Poll::Ready(()) => {
+                    this.done = true;
+                    this._permit.take();
                     if let Some(flag) = &this.timeout_hit {
                         flag.store(true, Ordering::Relaxed);
                     }

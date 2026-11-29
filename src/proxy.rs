@@ -47,6 +47,9 @@ type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 type UpstreamConnector = BoundedConnector<hyper_rustls::HttpsConnector<HttpConnector>>;
 type ProxyClient = Client<UpstreamConnector, ProxyBody>;
 
+#[derive(Clone, Copy)]
+struct ResponseBodyDeadline(Instant);
+
 #[derive(Clone)]
 struct ProxyState {
     config: Arc<Config>,
@@ -630,6 +633,10 @@ async fn handle_http3_request<S, R, B>(
         },
         None => simple_response(StatusCode::SERVICE_UNAVAILABLE, false),
     };
+    let response_body_deadline = response
+        .extensions()
+        .get::<ResponseBodyDeadline>()
+        .map(|deadline| deadline.0);
     match drain_http3_request_body(
         &receive_stream,
         &received_body_bytes,
@@ -655,8 +662,8 @@ async fn handle_http3_request<S, R, B>(
         }
     }
     let (parts, mut body) = response.into_parts();
-    match tokio::time::timeout(
-        write_timeout,
+    match tokio::time::timeout_at(
+        downstream_write_deadline(write_timeout, response_body_deadline),
         stream.send_response(Response::from_parts(parts, ())),
     )
     .await
@@ -675,7 +682,12 @@ async fn handle_http3_request<S, R, B>(
         match frame {
             Ok(frame) => match frame.into_data() {
                 Ok(data) => {
-                    match tokio::time::timeout(write_timeout, stream.send_data(data)).await {
+                    match tokio::time::timeout_at(
+                        downstream_write_deadline(write_timeout, response_body_deadline),
+                        stream.send_data(data),
+                    )
+                    .await
+                    {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             tracing::debug!(error = %error, "HTTP/3 response data failed");
@@ -689,8 +701,11 @@ async fn handle_http3_request<S, R, B>(
                 }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        match tokio::time::timeout(write_timeout, stream.send_trailers(trailers))
-                            .await
+                        match tokio::time::timeout_at(
+                            downstream_write_deadline(write_timeout, response_body_deadline),
+                            stream.send_trailers(trailers),
+                        )
+                        .await
                         {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => {
@@ -717,6 +732,11 @@ async fn handle_http3_request<S, R, B>(
         Err(_) => tracing::debug!("HTTP/3 response stream finish timed out"),
     }
     drop(request_permit);
+}
+
+fn downstream_write_deadline(write_timeout: Duration, body_deadline: Option<Instant>) -> Instant {
+    let write_deadline = Instant::now() + write_timeout;
+    body_deadline.map_or(write_deadline, |deadline| deadline.min(write_deadline))
 }
 
 enum H3BodyDrainError {
@@ -1187,17 +1207,20 @@ where
             let (mut parts, body) = response.into_parts();
             strip_hop_headers(&mut parts.headers);
             let limited = Limited::new(body, config.limits.max_body_bytes);
+            let response_body_deadline =
+                Instant::now() + Duration::from_millis(config.limits.response_body_timeout_ms);
             let body = DeadlineBody::new(
                 limited,
                 Duration::from_millis(config.limits.body_idle_timeout_ms),
-                Some(Duration::from_millis(
-                    config.limits.response_body_timeout_ms,
-                )),
+                Some(response_body_deadline.saturating_duration_since(Instant::now())),
                 None,
                 request_permit,
             )
             .boxed_unsync();
             let mut response = Response::from_parts(parts, body);
+            response
+                .extensions_mut()
+                .insert(ResponseBodyDeadline(response_body_deadline));
             if let Some(port) = state.http3_port
                 && let Ok(value) = HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))
             {

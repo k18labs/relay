@@ -714,7 +714,7 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .to_string_lossy()
         .replace('\\', "/");
     let config_text = format!(
-        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nbody_idle_timeout_ms = 100\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 1\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nbody_idle_timeout_ms = 1000\nrequest_body_timeout_ms = 2000\nresponse_body_timeout_ms = 200\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 2\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
     );
     let config = Arc::new(Config::parse(&config_text).unwrap());
     let server_tls = tls::load_server_config(&config.tls).unwrap();
@@ -769,28 +769,44 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .await
         .expect("stalled request did not reach upstream")
         .expect("upstream task stopped");
-    let response = tokio::time::timeout(Duration::from_secs(3), stalled.recv_response())
-        .await
-        .expect("stalled request did not time out")
-        .unwrap();
-    assert_eq!(response.status(), http::StatusCode::REQUEST_TIMEOUT);
-    while let Some(_chunk) = stalled.recv_data().await.unwrap() {}
     let mut saw_cancellation_code = false;
-    for _ in 0..8 {
-        match tokio::time::timeout(
-            Duration::from_secs(1),
-            stalled.send_data(Bytes::from(vec![0; 64 * 1024])),
-        )
-        .await
-        .expect("request body cancellation did not reach the client")
-        {
-            Ok(()) => {}
-            Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
-                assert_eq!(code, h3::error::Code::H3_REQUEST_CANCELLED);
-                saw_cancellation_code = true;
-                break;
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            match stalled.send_data(Bytes::from_static(b"trickle")).await {
+                Ok(()) => {}
+                Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
+                    assert_eq!(code, h3::error::Code::H3_REQUEST_CANCELLED);
+                    saw_cancellation_code = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected upload cancellation error: {error:?}"),
             }
-            Err(error) => panic!("unexpected request body cancellation error: {error:?}"),
+        }
+        stalled.recv_response().await
+    })
+    .await
+    .expect("early upstream response did not obey its absolute deadline")
+    .unwrap();
+    assert_eq!(response.status(), http::StatusCode::GATEWAY_TIMEOUT);
+    while let Some(_chunk) = stalled.recv_data().await.unwrap() {}
+    if !saw_cancellation_code {
+        for _ in 0..8 {
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                stalled.send_data(Bytes::from(vec![0; 64 * 1024])),
+            )
+            .await
+            .expect("request body cancellation did not reach the client")
+            {
+                Ok(()) => {}
+                Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
+                    assert_eq!(code, h3::error::Code::H3_REQUEST_CANCELLED);
+                    saw_cancellation_code = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected request body cancellation error: {error:?}"),
+            }
         }
     }
     assert!(

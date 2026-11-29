@@ -660,7 +660,7 @@ async fn handle_http3_request<S, R, B>(
     let write_timeout = Duration::from_millis(state.config.limits.downstream_write_timeout_ms);
     let request_body_deadline =
         Instant::now() + Duration::from_millis(state.config.limits.request_body_timeout_ms);
-    let request_permit = state.request_permits.clone().try_acquire_owned().ok();
+    let mut request_permit = state.request_permits.clone().try_acquire_owned().ok();
     let mut response = match request_permit {
         Some(_) => match forward(request, state.clone(), true).await {
             Ok(response) => response,
@@ -668,7 +668,7 @@ async fn handle_http3_request<S, R, B>(
         },
         None => simple_response(StatusCode::SERVICE_UNAVAILABLE, false),
     };
-    let response_body_deadline = response
+    let mut response_body_deadline = response
         .extensions()
         .get::<ResponseBodyDeadline>()
         .map(|deadline| deadline.0);
@@ -678,22 +678,33 @@ async fn handle_http3_request<S, R, B>(
         state.config.limits.max_body_bytes,
         Duration::from_millis(state.config.limits.body_idle_timeout_ms),
         request_body_deadline,
+        response_body_deadline,
     )
     .await
     {
         Ok(()) => {}
         Err(H3BodyDrainError::TooLarge) => {
             response = simple_response(StatusCode::PAYLOAD_TOO_LARGE, false);
+            response_body_deadline = None;
         }
         Err(H3BodyDrainError::Stream(error)) => {
             tracing::debug!(error = %error, "HTTP/3 request body drain failed");
             stop_http3_request_body(&receive_stream).await;
             response = simple_response(StatusCode::BAD_REQUEST, false);
+            response_body_deadline = None;
         }
-        Err(H3BodyDrainError::TimedOut) => {
+        Err(H3BodyDrainError::RequestTimedOut) => {
             tracing::debug!("HTTP/3 request body drain timed out");
             stop_http3_request_body(&receive_stream).await;
             response = simple_response(StatusCode::REQUEST_TIMEOUT, false);
+            response_body_deadline = None;
+        }
+        Err(H3BodyDrainError::ResponseTimedOut) => {
+            tracing::debug!("HTTP/3 request body drain exceeded the response body deadline");
+            drop(request_permit.take());
+            stop_http3_request_body(&receive_stream).await;
+            response = simple_response(StatusCode::GATEWAY_TIMEOUT, false);
+            response_body_deadline = None;
         }
     }
     let (parts, mut body) = response.into_parts();
@@ -776,8 +787,24 @@ fn downstream_write_deadline(write_timeout: Duration, body_deadline: Option<Inst
 
 enum H3BodyDrainError {
     TooLarge,
-    TimedOut,
+    RequestTimedOut,
+    ResponseTimedOut,
     Stream(BoxError),
+}
+
+#[derive(Clone, Copy)]
+enum H3BodyTimeoutKind {
+    Request,
+    Response,
+}
+
+impl H3BodyTimeoutKind {
+    fn into_error(self) -> H3BodyDrainError {
+        match self {
+            Self::Request => H3BodyDrainError::RequestTimedOut,
+            Self::Response => H3BodyDrainError::ResponseTimedOut,
+        }
+    }
 }
 
 fn record_http3_body_bytes(received_body_bytes: &AtomicUsize, count: usize) -> usize {
@@ -801,22 +828,27 @@ async fn drain_http3_request_body<S>(
     received_body_bytes: &AtomicUsize,
     max_body_bytes: usize,
     idle_timeout: Duration,
-    total_deadline: Instant,
+    request_body_deadline: Instant,
+    response_body_deadline: Option<Instant>,
 ) -> Result<(), H3BodyDrainError>
 where
     S: h3::quic::RecvStream + Send + 'static,
 {
+    let (total_deadline, timeout_kind) = match response_body_deadline {
+        Some(deadline) if deadline <= request_body_deadline => {
+            (deadline, H3BodyTimeoutKind::Response)
+        }
+        _ => (request_body_deadline, H3BodyTimeoutKind::Request),
+    };
     if received_body_bytes.load(Ordering::Relaxed) > max_body_bytes {
         stop_http3_request_body(stream).await;
         return Err(H3BodyDrainError::TooLarge);
     }
     loop {
-        let timeout = idle_timeout.min(total_deadline.saturating_duration_since(Instant::now()));
-        if timeout.is_zero() {
-            return Err(H3BodyDrainError::TimedOut);
-        }
-        let data = tokio::time::timeout(
-            timeout,
+        let (deadline, timeout_error) =
+            next_h3_body_drain_deadline(idle_timeout, total_deadline, timeout_kind);
+        let data = tokio::time::timeout_at(
+            deadline,
             std::future::poll_fn(|cx| {
                 stream
                     .lock()
@@ -825,7 +857,7 @@ where
             }),
         )
         .await
-        .map_err(|_| H3BodyDrainError::TimedOut)?
+        .map_err(|_| timeout_error)?
         .map_err(|error| H3BodyDrainError::Stream(Box::new(error)))?;
         if let Some(data) = data {
             let total = record_http3_body_bytes(received_body_bytes, data.remaining());
@@ -837,13 +869,10 @@ where
         }
 
         loop {
-            let timeout =
-                idle_timeout.min(total_deadline.saturating_duration_since(Instant::now()));
-            if timeout.is_zero() {
-                return Err(H3BodyDrainError::TimedOut);
-            }
-            let trailers = tokio::time::timeout(
-                timeout,
+            let (deadline, timeout_error) =
+                next_h3_body_drain_deadline(idle_timeout, total_deadline, timeout_kind);
+            let trailers = tokio::time::timeout_at(
+                deadline,
                 std::future::poll_fn(|cx| {
                     stream
                         .lock()
@@ -852,12 +881,25 @@ where
                 }),
             )
             .await
-            .map_err(|_| H3BodyDrainError::TimedOut)?
+            .map_err(|_| timeout_error)?
             .map_err(|error| H3BodyDrainError::Stream(Box::new(error)))?;
             if trailers.is_none() {
                 return Ok(());
             }
         }
+    }
+}
+
+fn next_h3_body_drain_deadline(
+    idle_timeout: Duration,
+    total_deadline: Instant,
+    timeout_kind: H3BodyTimeoutKind,
+) -> (Instant, H3BodyDrainError) {
+    let idle_deadline = Instant::now() + idle_timeout;
+    if total_deadline <= idle_deadline {
+        (total_deadline, timeout_kind.into_error())
+    } else {
+        (idle_deadline, H3BodyDrainError::RequestTimedOut)
     }
 }
 

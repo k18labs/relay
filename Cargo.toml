@@ -29,6 +29,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 tower-service = "0.3"
 webpki-roots = "1.0"
 
+[patch.crates-io]
+h3-quinn = { path = "vendor/h3-quinn" }
+
 [profile.release]
 lto = true
 codegen-units = 1

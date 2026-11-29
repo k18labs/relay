@@ -579,7 +579,6 @@ async fn http3_reset_releases_global_request_capacity_across_connections() {
 }
 
 #[tokio::test]
-#[ignore = "Known h3-quinn 0.0.10 panic when stop_sending races a pending read; see ROADMAP"]
 async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
     let (upstream, mut started_rx, upstream_task) = start_immediate_upstream().await;
     let certificate = fixture("localhost-cert.pem")
@@ -636,6 +635,10 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .body(())
         .unwrap();
     let mut stalled = sender.send_request(request).await.unwrap();
+    stalled
+        .send_data(Bytes::from_static(b"partial upload"))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
         .await
         .expect("stalled request did not reach upstream")
@@ -646,6 +649,30 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::REQUEST_TIMEOUT);
     while let Some(_chunk) = stalled.recv_data().await.unwrap() {}
+    let mut saw_cancellation_code = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            stalled.send_data(Bytes::from(vec![0; 64 * 1024])),
+        )
+        .await
+        .expect("request body cancellation did not reach the client")
+        {
+            Ok(()) => {}
+            Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
+                assert_eq!(code, h3::error::Code::H3_REQUEST_CANCELLED);
+                saw_cancellation_code = true;
+                break;
+            }
+            Err(error) => panic!("unexpected request body cancellation error: {error:?}"),
+        }
+    }
+    assert!(
+        saw_cancellation_code,
+        "server did not send STOP_SENDING with H3_REQUEST_CANCELLED"
+    );
+    drop(stalled);
+    tokio::task::yield_now().await;
 
     let request = Request::get("https://example.org/after-timeout")
         .body(())

@@ -860,6 +860,81 @@ async fn returns_request_timeout_when_the_client_stalls_during_body_upload() {
 }
 
 #[tokio::test]
+async fn trickling_request_body_hits_total_deadline_and_releases_capacity() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut first, _) = upstream.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        loop {
+            let count = first.read(&mut buffer).await.unwrap();
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let _ = started_tx.send(());
+                break;
+            }
+        }
+        while first.read(&mut buffer).await.unwrap_or(0) != 0 {}
+        drop(first);
+
+        let (mut second, _) = upstream.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let _ = second.read(&mut request).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let relay_addr = relay_with_limits(
+        upstream_addr,
+        "max_concurrent_requests = 1\nbody_idle_timeout_ms = 150\nrequest_body_timeout_ms = 300",
+    )
+    .await;
+
+    let mut client = TcpStream::connect(relay_addr).await.unwrap();
+    client
+        .write_all(
+            b"POST /upload HTTP/1.1\r\nHost: example.org\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nx",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), started_rx)
+        .await
+        .expect("upstream did not receive the trickling request")
+        .unwrap();
+    let (mut client_reader, mut client_writer) = client.into_split();
+    let trickle = tokio::spawn(async move {
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if client_writer.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client_reader.read_to_end(&mut response),
+    )
+    .await
+    .expect("trickling request was not stopped by its total deadline")
+    .unwrap();
+    trickle.abort();
+    assert!(String::from_utf8_lossy(&response).contains("408"));
+
+    let response = request(relay_addr, "example.org", "").await;
+    assert!(
+        response.contains("200 OK"),
+        "capacity was not released: {response}"
+    );
+}
+
+#[tokio::test]
 async fn caps_concurrent_requests_and_releases_capacity_after_response_body() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();

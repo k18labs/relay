@@ -704,8 +704,11 @@ async fn http3_reset_releases_global_request_capacity_across_connections() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
+async fn run_stalled_http3_upload_timeout_case(
+    expected_status: http::StatusCode,
+    request_timeout_ms: u64,
+    response_timeout_ms: u64,
+) {
     let (upstream, mut started_rx, upstream_task) = start_immediate_upstream().await;
     let certificate = fixture("localhost-cert.pem")
         .to_string_lossy()
@@ -714,7 +717,7 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .to_string_lossy()
         .replace('\\', "/");
     let config_text = format!(
-        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nbody_idle_timeout_ms = 1000\nrequest_body_timeout_ms = 2000\nresponse_body_timeout_ms = 200\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 2\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nbody_idle_timeout_ms = 1000\nrequest_body_timeout_ms = {request_timeout_ms}\nresponse_body_timeout_ms = {response_timeout_ms}\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 2\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
     );
     let config = Arc::new(Config::parse(&config_text).unwrap());
     let server_tls = tls::load_server_config(&config.tls).unwrap();
@@ -788,7 +791,7 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
     .await
     .expect("early upstream response did not obey its absolute deadline")
     .unwrap();
-    assert_eq!(response.status(), http::StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(response.status(), expected_status);
     while let Some(_chunk) = stalled.recv_data().await.unwrap() {}
     if !saw_cancellation_code {
         for _ in 0..8 {
@@ -852,6 +855,16 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .expect("Relay shutdown timed out")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn h3_early_upstream_response_obeys_response_body_timeout() {
+    run_stalled_http3_upload_timeout_case(http::StatusCode::GATEWAY_TIMEOUT, 2000, 200).await;
+}
+
+#[tokio::test]
+async fn h3_stalled_upload_obeys_earlier_request_body_timeout() {
+    run_stalled_http3_upload_timeout_case(http::StatusCode::REQUEST_TIMEOUT, 200, 2000).await;
 }
 
 #[tokio::test]

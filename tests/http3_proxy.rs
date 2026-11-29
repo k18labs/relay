@@ -134,6 +134,31 @@ async fn start_immediate_upstream() -> (
     (address, started_rx, task)
 }
 
+async fn connect_http3_client(
+    endpoint: &quinn::Endpoint,
+    relay_address: std::net::SocketAddr,
+) -> (
+    h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    JoinHandle<()>,
+) {
+    let connection = tokio::time::timeout(
+        Duration::from_secs(3),
+        endpoint.connect(relay_address, "localhost").unwrap(),
+    )
+    .await
+    .expect("QUIC handshake timed out")
+    .expect("QUIC connection failed");
+    let mut builder = h3::client::builder();
+    let (mut driver, sender) = builder
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
+    let driver_task = tokio::spawn(async move {
+        let _ = driver.wait_idle().await;
+    });
+    (sender, driver_task)
+}
+
 async fn read_complete_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
@@ -425,6 +450,135 @@ async fn canceled_http3_upload_releases_request_capacity_on_the_connection() {
 }
 
 #[tokio::test]
+async fn http3_reset_releases_global_request_capacity_across_connections() {
+    let (upstream, mut started_rx, gates, upstream_task) = start_gated_upstream().await;
+    let certificate = fixture("localhost-cert.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let private_key = fixture("localhost-key.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let config_text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 4\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
+    );
+    let config = Arc::new(Config::parse(&config_text).unwrap());
+    let server_tls = tls::load_server_config(&config.tls).unwrap();
+    let client_tls = tls::build_upstream_client_config(&config.tls).unwrap();
+    let listener = TcpListener::bind(config.server.listen).await.unwrap();
+    let relay_address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(proxy::serve_with_tls(
+        listener,
+        config,
+        Some(server_tls),
+        client_tls,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let mut client_tls = (*tls::build_upstream_client_config(&TlsConfig {
+        certificate: None,
+        private_key: None,
+        upstream_ca_files: vec![fixture("test-ca.pem")],
+    })
+    .unwrap())
+    .clone();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let (mut first_sender, first_driver) = connect_http3_client(&endpoint, relay_address).await;
+    let (mut second_sender, second_driver) = connect_http3_client(&endpoint, relay_address).await;
+
+    let request = Request::post("https://example.org/reset").body(()).unwrap();
+    let mut reset = first_sender.send_request(request).await.unwrap();
+    reset
+        .send_data(Bytes::from_static(b"partial upload"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("reset request did not reach upstream")
+        .expect("upstream task stopped");
+
+    let request = Request::get("https://example.org/while-at-cap")
+        .body(())
+        .unwrap();
+    let mut rejected = second_sender.send_request(request).await.unwrap();
+    rejected.finish().await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), rejected.recv_response())
+        .await
+        .expect("request at global capacity did not receive a response")
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    while let Some(mut chunk) = rejected.recv_data().await.unwrap() {
+        chunk.advance(chunk.remaining());
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), started_rx.recv())
+            .await
+            .is_err(),
+        "a request over the global limit reached upstream"
+    );
+
+    reset.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    drop(reset);
+    gates.add_permits(1);
+
+    let mut followup_sender = second_sender.clone();
+    let followup_task = tokio::spawn(async move {
+        loop {
+            let request = Request::get("https://example.org/after-reset")
+                .body(())
+                .unwrap();
+            let mut stream = followup_sender.send_request(request).await.unwrap();
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            if response.status() == http::StatusCode::SERVICE_UNAVAILABLE {
+                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                    chunk.advance(chunk.remaining());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            assert_eq!(response.status(), http::StatusCode::OK);
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                chunk.advance(chunk.remaining());
+            }
+            break;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("global request capacity was not released after the H3 reset")
+        .expect("upstream task stopped");
+    gates.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), followup_task)
+        .await
+        .expect("follow-up request did not finish")
+        .unwrap();
+
+    endpoint.close(0u32.into(), b"test complete");
+    tokio::time::timeout(Duration::from_secs(3), first_driver)
+        .await
+        .expect("first HTTP/3 client driver shutdown timed out")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), second_driver)
+        .await
+        .expect("second HTTP/3 client driver shutdown timed out")
+        .unwrap();
+    upstream_task.abort();
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("Relay shutdown timed out")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 #[ignore = "Known h3-quinn 0.0.10 panic when stop_sending races a pending read; see ROADMAP"]
 async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
     let (upstream, mut started_rx, upstream_task) = start_immediate_upstream().await;
@@ -639,6 +793,121 @@ async fn limits_concurrent_http3_streams_on_a_single_connection() {
         .expect("Relay shutdown timed out")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn graceful_http3_shutdown_drains_bounded_active_requests() {
+    let (upstream, mut started_rx, gates, upstream_task) = start_gated_upstream().await;
+    let certificate = fixture("localhost-cert.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let private_key = fixture("localhost-key.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let config_text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nmax_concurrent_requests = 2\nmax_concurrent_streams_per_connection = 4\nshutdown_timeout_ms = 1500\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
+    );
+    let config = Arc::new(Config::parse(&config_text).unwrap());
+    let server_tls = tls::load_server_config(&config.tls).unwrap();
+    let client_tls = tls::build_upstream_client_config(&config.tls).unwrap();
+    let listener = TcpListener::bind(config.server.listen).await.unwrap();
+    let relay_address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(proxy::serve_with_tls(
+        listener,
+        config,
+        Some(server_tls),
+        client_tls,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let mut client_tls = (*tls::build_upstream_client_config(&TlsConfig {
+        certificate: None,
+        private_key: None,
+        upstream_ca_files: vec![fixture("test-ca.pem")],
+    })
+    .unwrap())
+    .clone();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let (sender, driver_task) = connect_http3_client(&endpoint, relay_address).await;
+
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let mut sender = sender.clone();
+        requests.spawn(async move {
+            let request = Request::get("https://example.org/shutdown-load")
+                .body(())
+                .unwrap();
+            let mut stream = sender.send_request(request).await.unwrap();
+            stream.finish().await.unwrap();
+            let response = stream.recv_response().await.unwrap();
+            let status = response.status();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                chunk.advance(chunk.remaining());
+            }
+            status
+        });
+    }
+
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+            .await
+            .expect("bounded active request did not reach upstream")
+            .expect("upstream task stopped");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), started_rx.recv())
+            .await
+            .is_err(),
+        "more than two concurrent H3 requests reached upstream"
+    );
+
+    let mut rejected = Vec::new();
+    for _ in 0..2 {
+        let status = tokio::time::timeout(Duration::from_secs(3), requests.join_next())
+            .await
+            .expect("limited request did not receive a response")
+            .expect("request task set ended early")
+            .unwrap();
+        rejected.push(status);
+    }
+    assert_eq!(
+        rejected,
+        vec![
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            http::StatusCode::SERVICE_UNAVAILABLE
+        ]
+    );
+
+    let shutdown_started = tokio::time::Instant::now();
+    shutdown_tx.send(()).unwrap();
+    gates.add_permits(2);
+    for _ in 0..2 {
+        let status = tokio::time::timeout(Duration::from_secs(3), requests.join_next())
+            .await
+            .expect("active request did not drain during shutdown")
+            .expect("request task set ended early")
+            .unwrap();
+        assert_eq!(status, http::StatusCode::OK);
+    }
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("Relay did not shut down under active HTTP/3 load")
+        .unwrap()
+        .unwrap();
+    assert!(shutdown_started.elapsed() < Duration::from_secs(2));
+
+    endpoint.close(0u32.into(), b"test complete");
+    tokio::time::timeout(Duration::from_secs(3), driver_task)
+        .await
+        .expect("HTTP/3 client driver shutdown timed out")
+        .unwrap();
+    upstream_task.abort();
 }
 
 #[tokio::test]

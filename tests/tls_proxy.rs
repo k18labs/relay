@@ -594,6 +594,177 @@ async fn canceled_http2_request_releases_request_capacity_on_the_connection() {
 }
 
 #[tokio::test]
+async fn http2_body_cancellation_and_flow_control_deadline_release_capacity() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = upstream.accept().await else {
+                return;
+            };
+            let started = started_tx.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut byte = [0; 1];
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 16 * 1024 {
+                    if stream.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    request.push(byte[0]);
+                }
+                let _ = started.send(());
+                if request.starts_with(b"GET /after-timeout ")
+                    || request.starts_with(b"GET /after-reset ")
+                {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    return;
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 67108864\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let chunk = [b'x'; 16 * 1024];
+                loop {
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let certificate = fixture_toml_path("localhost-cert.pem");
+    let private_key = fixture_toml_path("localhost-key.pem");
+    let text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nmax_body_bytes = 134217728\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 4\nresponse_body_timeout_ms = 250\ndownstream_write_timeout_ms = 3000\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream_address}\"\n"
+    );
+    let config = Arc::new(Config::parse(&text).unwrap());
+    let server_tls = tls::load_server_config(&config.tls).unwrap();
+    let client_tls = tls::build_upstream_client_config(&config.tls).unwrap();
+    let listener = TcpListener::bind(config.server.listen).await.unwrap();
+    let relay_address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(proxy::serve_with_tls(
+        listener,
+        config,
+        Some(server_tls),
+        client_tls,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let tcp = TcpStream::connect(relay_address).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut client_tls = (*tls::build_upstream_client_config(&TlsConfig {
+        certificate: None,
+        private_key: None,
+        upstream_ca_files: vec![fixture("test-ca.pem")],
+    })
+    .unwrap())
+    .clone();
+    client_tls.alpn_protocols = vec![b"h2".to_vec()];
+    let client = tokio_rustls::TlsConnector::from(Arc::new(client_tls))
+        .connect(server_name, tcp)
+        .await
+        .unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+            .await
+            .unwrap();
+    let connection_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let request = Request::builder()
+        .uri("https://example.org/cancel")
+        .header(header::HOST, "example.org")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let cancelled_response = sender.send_request(request).await.unwrap();
+    assert_eq!(cancelled_response.status(), http::StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("cancelled response did not reach upstream")
+        .expect("upstream task stopped");
+
+    drop(cancelled_response);
+    let request = Request::builder()
+        .uri("https://example.org/large")
+        .header(header::HOST, "example.org")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut stalled_response =
+        tokio::time::timeout(Duration::from_secs(1), sender.send_request(request))
+            .await
+            .expect("request capacity was not released after client cancellation")
+            .unwrap();
+    assert_eq!(stalled_response.status(), http::StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("large response did not reach upstream after cancellation")
+        .expect("upstream task stopped");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let request = Request::builder()
+        .uri("https://example.org/after-timeout")
+        .header(header::HOST, "example.org")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), sender.send_request(request))
+        .await
+        .expect("new HTTP/2 request timed out")
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        &b"ok"[..]
+    );
+
+    let stalled_body = tokio::time::timeout(
+        Duration::from_secs(2),
+        stalled_response.body_mut().collect(),
+    )
+    .await
+    .expect("expired response was not reset after flow control resumed");
+    assert!(
+        stalled_body.is_err(),
+        "expired HTTP/2 response completed successfully"
+    );
+
+    let request = Request::builder()
+        .uri("https://example.org/after-reset")
+        .header(header::HOST, "example.org")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), sender.send_request(request))
+        .await
+        .expect("unrelated HTTP/2 stream was closed with the expired response")
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        &b"ok"[..]
+    );
+
+    drop(sender);
+    connection_task.abort();
+    upstream_task.abort();
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("Relay shutdown timed out")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn rejects_clients_that_do_not_finish_tls_handshake() {
     let (upstream, _upstream_task) = start_http_upstream().await;
     let certificate = fixture_toml_path("localhost-cert.pem");

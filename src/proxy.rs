@@ -29,6 +29,7 @@ use rustls::{ClientConfig, ServerConfig};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
+    sync::Notify,
     task::JoinSet,
     time::{Instant, Sleep},
 };
@@ -49,6 +50,40 @@ type ProxyClient = Client<UpstreamConnector, ProxyBody>;
 
 #[derive(Clone, Copy)]
 struct ResponseBodyDeadline(Instant);
+
+#[derive(Clone)]
+struct RequestPermitLease {
+    permit: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
+    released: Arc<Notify>,
+}
+
+impl RequestPermitLease {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            permit: Arc::new(Mutex::new(Some(permit))),
+            released: Arc::new(Notify::new()),
+        }
+    }
+
+    fn release(&self) {
+        if let Ok(mut permit) = self.permit.lock() {
+            permit.take();
+        }
+        self.released.notify_one();
+    }
+
+    fn release_at(&self, deadline: Instant) {
+        let lease = self.clone();
+        tokio::spawn(async move {
+            let released = lease.released.notified();
+            tokio::pin!(released);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => lease.release(),
+                _ = &mut released => {},
+            }
+        });
+    }
+}
 
 #[derive(Clone)]
 struct ProxyState {
@@ -1209,6 +1244,10 @@ where
             let limited = Limited::new(body, config.limits.max_body_bytes);
             let response_body_deadline =
                 Instant::now() + Duration::from_millis(config.limits.response_body_timeout_ms);
+            let request_permit = request_permit.map(RequestPermitLease::new);
+            if let Some(permit) = &request_permit {
+                permit.release_at(response_body_deadline);
+            }
             let body = DeadlineBody::new(
                 limited,
                 Duration::from_millis(config.limits.body_idle_timeout_ms),
@@ -1257,7 +1296,7 @@ struct DeadlineBody<B> {
     sleep: Pin<Box<Sleep>>,
     total_sleep: Option<Pin<Box<Sleep>>>,
     timeout_hit: Option<Arc<AtomicBool>>,
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _permit: Option<RequestPermitLease>,
     done: bool,
 }
 
@@ -1267,7 +1306,7 @@ impl<B> DeadlineBody<B> {
         timeout: Duration,
         total_timeout: Option<Duration>,
         timeout_hit: Option<Arc<AtomicBool>>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: Option<RequestPermitLease>,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
@@ -1282,6 +1321,14 @@ impl<B> DeadlineBody<B> {
 }
 
 impl<B> Unpin for DeadlineBody<B> {}
+
+impl<B> Drop for DeadlineBody<B> {
+    fn drop(&mut self) {
+        if let Some(permit) = self._permit.take() {
+            permit.release();
+        }
+    }
+}
 
 impl<B> Body for DeadlineBody<B>
 where
@@ -1306,7 +1353,9 @@ where
             .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
         {
             this.done = true;
-            this._permit.take();
+            if let Some(permit) = this._permit.take() {
+                permit.release();
+            }
             if let Some(flag) = &this.timeout_hit {
                 flag.store(true, Ordering::Relaxed);
             }
@@ -1322,18 +1371,24 @@ where
             }
             Poll::Ready(Some(Err(error))) => {
                 this.done = true;
-                this._permit.take();
+                if let Some(permit) = this._permit.take() {
+                    permit.release();
+                }
                 Poll::Ready(Some(Err(error.into())))
             }
             Poll::Ready(None) => {
                 this.done = true;
-                this._permit.take();
+                if let Some(permit) = this._permit.take() {
+                    permit.release();
+                }
                 Poll::Ready(None)
             }
             Poll::Pending => match this.sleep.as_mut().poll(cx) {
                 Poll::Ready(()) => {
                     this.done = true;
-                    this._permit.take();
+                    if let Some(permit) = this._permit.take() {
+                        permit.release();
+                    }
                     if let Some(flag) = &this.timeout_hit {
                         flag.store(true, Ordering::Relaxed);
                     }

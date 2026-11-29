@@ -102,6 +102,30 @@ fn rejects_request_body_timeouts_over_one_hour() {
 }
 
 #[test]
+fn defaults_response_body_timeout_to_one_hour() {
+    let config = Config::parse(VALID).expect("valid config");
+    assert_eq!(config.limits.response_body_timeout_ms, 3_600_000);
+}
+
+#[test]
+fn accepts_response_body_timeout_up_to_one_day() {
+    let input = format!("{VALID}\n[limits]\nresponse_body_timeout_ms = 86400000\n");
+    let config = Config::parse(&input).expect("bounded response body timeout");
+    assert_eq!(config.limits.response_body_timeout_ms, 86_400_000);
+}
+
+#[test]
+fn rejects_response_body_timeouts_outside_supported_bounds() {
+    for timeout in [0, 86_400_001, u64::MAX] {
+        let input = format!("{VALID}\n[limits]\nresponse_body_timeout_ms = {timeout}\n");
+        assert!(
+            Config::parse(&input).is_err(),
+            "response_body_timeout_ms={timeout}"
+        );
+    }
+}
+
+#[test]
 fn accepts_a_bounded_http2_stream_limit() {
     let input = format!("{VALID}\n[limits]\nmax_concurrent_streams_per_connection = 32\n");
     assert!(Config::parse(&input).is_ok());

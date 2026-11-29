@@ -29,6 +29,7 @@ use rustls::{ClientConfig, ServerConfig};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
+    sync::Notify,
     task::JoinSet,
     time::{Instant, Sleep},
 };
@@ -46,6 +47,43 @@ type BoxError = Box<dyn Error + Send + Sync>;
 type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 type UpstreamConnector = BoundedConnector<hyper_rustls::HttpsConnector<HttpConnector>>;
 type ProxyClient = Client<UpstreamConnector, ProxyBody>;
+
+#[derive(Clone, Copy)]
+struct ResponseBodyDeadline(Instant);
+
+#[derive(Clone)]
+struct RequestPermitLease {
+    permit: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
+    released: Arc<Notify>,
+}
+
+impl RequestPermitLease {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self {
+            permit: Arc::new(Mutex::new(Some(permit))),
+            released: Arc::new(Notify::new()),
+        }
+    }
+
+    fn release(&self) {
+        if let Ok(mut permit) = self.permit.lock() {
+            permit.take();
+        }
+        self.released.notify_one();
+    }
+
+    fn release_at(&self, deadline: Instant) {
+        let lease = self.clone();
+        tokio::spawn(async move {
+            let released = lease.released.notified();
+            tokio::pin!(released);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => lease.release(),
+                _ = &mut released => {},
+            }
+        });
+    }
+}
 
 #[derive(Clone)]
 struct ProxyState {
@@ -622,7 +660,7 @@ async fn handle_http3_request<S, R, B>(
     let write_timeout = Duration::from_millis(state.config.limits.downstream_write_timeout_ms);
     let request_body_deadline =
         Instant::now() + Duration::from_millis(state.config.limits.request_body_timeout_ms);
-    let request_permit = state.request_permits.clone().try_acquire_owned().ok();
+    let mut request_permit = state.request_permits.clone().try_acquire_owned().ok();
     let mut response = match request_permit {
         Some(_) => match forward(request, state.clone(), true).await {
             Ok(response) => response,
@@ -630,33 +668,48 @@ async fn handle_http3_request<S, R, B>(
         },
         None => simple_response(StatusCode::SERVICE_UNAVAILABLE, false),
     };
+    let mut response_body_deadline = response
+        .extensions()
+        .get::<ResponseBodyDeadline>()
+        .map(|deadline| deadline.0);
     match drain_http3_request_body(
         &receive_stream,
         &received_body_bytes,
         state.config.limits.max_body_bytes,
         Duration::from_millis(state.config.limits.body_idle_timeout_ms),
         request_body_deadline,
+        response_body_deadline,
     )
     .await
     {
         Ok(()) => {}
         Err(H3BodyDrainError::TooLarge) => {
             response = simple_response(StatusCode::PAYLOAD_TOO_LARGE, false);
+            response_body_deadline = None;
         }
         Err(H3BodyDrainError::Stream(error)) => {
             tracing::debug!(error = %error, "HTTP/3 request body drain failed");
             stop_http3_request_body(&receive_stream).await;
             response = simple_response(StatusCode::BAD_REQUEST, false);
+            response_body_deadline = None;
         }
-        Err(H3BodyDrainError::TimedOut) => {
+        Err(H3BodyDrainError::RequestTimedOut) => {
             tracing::debug!("HTTP/3 request body drain timed out");
             stop_http3_request_body(&receive_stream).await;
             response = simple_response(StatusCode::REQUEST_TIMEOUT, false);
+            response_body_deadline = None;
+        }
+        Err(H3BodyDrainError::ResponseTimedOut) => {
+            tracing::debug!("HTTP/3 request body drain exceeded the response body deadline");
+            drop(request_permit.take());
+            stop_http3_request_body(&receive_stream).await;
+            response = simple_response(StatusCode::GATEWAY_TIMEOUT, false);
+            response_body_deadline = None;
         }
     }
     let (parts, mut body) = response.into_parts();
-    match tokio::time::timeout(
-        write_timeout,
+    match tokio::time::timeout_at(
+        downstream_write_deadline(write_timeout, response_body_deadline),
         stream.send_response(Response::from_parts(parts, ())),
     )
     .await
@@ -675,7 +728,12 @@ async fn handle_http3_request<S, R, B>(
         match frame {
             Ok(frame) => match frame.into_data() {
                 Ok(data) => {
-                    match tokio::time::timeout(write_timeout, stream.send_data(data)).await {
+                    match tokio::time::timeout_at(
+                        downstream_write_deadline(write_timeout, response_body_deadline),
+                        stream.send_data(data),
+                    )
+                    .await
+                    {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             tracing::debug!(error = %error, "HTTP/3 response data failed");
@@ -689,8 +747,11 @@ async fn handle_http3_request<S, R, B>(
                 }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        match tokio::time::timeout(write_timeout, stream.send_trailers(trailers))
-                            .await
+                        match tokio::time::timeout_at(
+                            downstream_write_deadline(write_timeout, response_body_deadline),
+                            stream.send_trailers(trailers),
+                        )
+                        .await
                         {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => {
@@ -719,10 +780,31 @@ async fn handle_http3_request<S, R, B>(
     drop(request_permit);
 }
 
+fn downstream_write_deadline(write_timeout: Duration, body_deadline: Option<Instant>) -> Instant {
+    let write_deadline = Instant::now() + write_timeout;
+    body_deadline.map_or(write_deadline, |deadline| deadline.min(write_deadline))
+}
+
 enum H3BodyDrainError {
     TooLarge,
-    TimedOut,
+    RequestTimedOut,
+    ResponseTimedOut,
     Stream(BoxError),
+}
+
+#[derive(Clone, Copy)]
+enum H3BodyTimeoutKind {
+    Request,
+    Response,
+}
+
+impl H3BodyTimeoutKind {
+    fn into_error(self) -> H3BodyDrainError {
+        match self {
+            Self::Request => H3BodyDrainError::RequestTimedOut,
+            Self::Response => H3BodyDrainError::ResponseTimedOut,
+        }
+    }
 }
 
 fn record_http3_body_bytes(received_body_bytes: &AtomicUsize, count: usize) -> usize {
@@ -746,22 +828,27 @@ async fn drain_http3_request_body<S>(
     received_body_bytes: &AtomicUsize,
     max_body_bytes: usize,
     idle_timeout: Duration,
-    total_deadline: Instant,
+    request_body_deadline: Instant,
+    response_body_deadline: Option<Instant>,
 ) -> Result<(), H3BodyDrainError>
 where
     S: h3::quic::RecvStream + Send + 'static,
 {
+    let (total_deadline, timeout_kind) = match response_body_deadline {
+        Some(deadline) if deadline <= request_body_deadline => {
+            (deadline, H3BodyTimeoutKind::Response)
+        }
+        _ => (request_body_deadline, H3BodyTimeoutKind::Request),
+    };
     if received_body_bytes.load(Ordering::Relaxed) > max_body_bytes {
         stop_http3_request_body(stream).await;
         return Err(H3BodyDrainError::TooLarge);
     }
     loop {
-        let timeout = idle_timeout.min(total_deadline.saturating_duration_since(Instant::now()));
-        if timeout.is_zero() {
-            return Err(H3BodyDrainError::TimedOut);
-        }
-        let data = tokio::time::timeout(
-            timeout,
+        let (deadline, timeout_error) =
+            next_h3_body_drain_deadline(idle_timeout, total_deadline, timeout_kind);
+        let data = tokio::time::timeout_at(
+            deadline,
             std::future::poll_fn(|cx| {
                 stream
                     .lock()
@@ -770,7 +857,7 @@ where
             }),
         )
         .await
-        .map_err(|_| H3BodyDrainError::TimedOut)?
+        .map_err(|_| timeout_error)?
         .map_err(|error| H3BodyDrainError::Stream(Box::new(error)))?;
         if let Some(data) = data {
             let total = record_http3_body_bytes(received_body_bytes, data.remaining());
@@ -782,13 +869,10 @@ where
         }
 
         loop {
-            let timeout =
-                idle_timeout.min(total_deadline.saturating_duration_since(Instant::now()));
-            if timeout.is_zero() {
-                return Err(H3BodyDrainError::TimedOut);
-            }
-            let trailers = tokio::time::timeout(
-                timeout,
+            let (deadline, timeout_error) =
+                next_h3_body_drain_deadline(idle_timeout, total_deadline, timeout_kind);
+            let trailers = tokio::time::timeout_at(
+                deadline,
                 std::future::poll_fn(|cx| {
                     stream
                         .lock()
@@ -797,12 +881,25 @@ where
                 }),
             )
             .await
-            .map_err(|_| H3BodyDrainError::TimedOut)?
+            .map_err(|_| timeout_error)?
             .map_err(|error| H3BodyDrainError::Stream(Box::new(error)))?;
             if trailers.is_none() {
                 return Ok(());
             }
         }
+    }
+}
+
+fn next_h3_body_drain_deadline(
+    idle_timeout: Duration,
+    total_deadline: Instant,
+    timeout_kind: H3BodyTimeoutKind,
+) -> (Instant, H3BodyDrainError) {
+    let idle_deadline = Instant::now() + idle_timeout;
+    if total_deadline <= idle_deadline {
+        (total_deadline, timeout_kind.into_error())
+    } else {
+        (idle_deadline, H3BodyDrainError::RequestTimedOut)
     }
 }
 
@@ -1187,15 +1284,24 @@ where
             let (mut parts, body) = response.into_parts();
             strip_hop_headers(&mut parts.headers);
             let limited = Limited::new(body, config.limits.max_body_bytes);
+            let response_body_deadline =
+                Instant::now() + Duration::from_millis(config.limits.response_body_timeout_ms);
+            let request_permit = request_permit.map(RequestPermitLease::new);
+            if let Some(permit) = &request_permit {
+                permit.release_at(response_body_deadline);
+            }
             let body = DeadlineBody::new(
                 limited,
                 Duration::from_millis(config.limits.body_idle_timeout_ms),
-                None,
+                Some(response_body_deadline.saturating_duration_since(Instant::now())),
                 None,
                 request_permit,
             )
             .boxed_unsync();
             let mut response = Response::from_parts(parts, body);
+            response
+                .extensions_mut()
+                .insert(ResponseBodyDeadline(response_body_deadline));
             if let Some(port) = state.http3_port
                 && let Ok(value) = HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400"))
             {
@@ -1232,7 +1338,8 @@ struct DeadlineBody<B> {
     sleep: Pin<Box<Sleep>>,
     total_sleep: Option<Pin<Box<Sleep>>>,
     timeout_hit: Option<Arc<AtomicBool>>,
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _permit: Option<RequestPermitLease>,
+    done: bool,
 }
 
 impl<B> DeadlineBody<B> {
@@ -1241,7 +1348,7 @@ impl<B> DeadlineBody<B> {
         timeout: Duration,
         total_timeout: Option<Duration>,
         timeout_hit: Option<Arc<AtomicBool>>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: Option<RequestPermitLease>,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
@@ -1250,11 +1357,20 @@ impl<B> DeadlineBody<B> {
             total_sleep: total_timeout.map(|duration| Box::pin(tokio::time::sleep(duration))),
             timeout_hit,
             _permit: permit,
+            done: false,
         }
     }
 }
 
 impl<B> Unpin for DeadlineBody<B> {}
+
+impl<B> Drop for DeadlineBody<B> {
+    fn drop(&mut self) {
+        if let Some(permit) = self._permit.take() {
+            permit.release();
+        }
+    }
+}
 
 impl<B> Body for DeadlineBody<B>
 where
@@ -1270,17 +1386,24 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
         if this
             .total_sleep
             .as_mut()
             .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
         {
+            this.done = true;
+            if let Some(permit) = this._permit.take() {
+                permit.release();
+            }
             if let Some(flag) = &this.timeout_hit {
                 flag.store(true, Ordering::Relaxed);
             }
             return Poll::Ready(Some(Err(Box::new(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "request body total timeout",
+                "body total timeout",
             )))));
         }
         match this.inner.as_mut().poll_frame(cx) {
@@ -1288,10 +1411,26 @@ where
                 this.sleep.as_mut().reset(Instant::now() + this.timeout);
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(error))) => {
+                this.done = true;
+                if let Some(permit) = this._permit.take() {
+                    permit.release();
+                }
+                Poll::Ready(Some(Err(error.into())))
+            }
+            Poll::Ready(None) => {
+                this.done = true;
+                if let Some(permit) = this._permit.take() {
+                    permit.release();
+                }
+                Poll::Ready(None)
+            }
             Poll::Pending => match this.sleep.as_mut().poll(cx) {
                 Poll::Ready(()) => {
+                    this.done = true;
+                    if let Some(permit) = this._permit.take() {
+                        permit.release();
+                    }
                     if let Some(flag) = &this.timeout_hit {
                         flag.store(true, Ordering::Relaxed);
                     }

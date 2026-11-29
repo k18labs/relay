@@ -450,6 +450,132 @@ async fn canceled_http3_upload_releases_request_capacity_on_the_connection() {
 }
 
 #[tokio::test]
+async fn http3_backpressure_total_body_deadline_releases_request_capacity() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let started = started_tx.clone();
+            tokio::spawn(async move {
+                let Ok(request) = read_request_headers(&mut stream).await else {
+                    return;
+                };
+                let _ = started.send(());
+                if request.starts_with(b"GET /after-timeout ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    return;
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 67108864\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let chunk = [b'x'; 16 * 1024];
+                loop {
+                    if stream.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let certificate = fixture("localhost-cert.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let private_key = fixture("localhost-key.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let config_text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nmax_body_bytes = 134217728\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 4\nresponse_body_timeout_ms = 250\ndownstream_write_timeout_ms = 3000\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
+    );
+    let config = Arc::new(Config::parse(&config_text).unwrap());
+    let server_tls = tls::load_server_config(&config.tls).unwrap();
+    let client_tls = tls::build_upstream_client_config(&config.tls).unwrap();
+    let listener = TcpListener::bind(config.server.listen).await.unwrap();
+    let relay_address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(proxy::serve_with_tls(
+        listener,
+        config,
+        Some(server_tls),
+        client_tls,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let mut client_tls = (*tls::build_upstream_client_config(&TlsConfig {
+        certificate: None,
+        private_key: None,
+        upstream_ca_files: vec![fixture("test-ca.pem")],
+    })
+    .unwrap())
+    .clone();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let connection = tokio::time::timeout(
+        Duration::from_secs(3),
+        endpoint.connect(relay_address, "localhost").unwrap(),
+    )
+    .await
+    .expect("QUIC handshake timed out")
+    .expect("QUIC connection failed");
+    let mut builder = h3::client::builder();
+    let (mut driver, mut sender) = builder
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
+    let driver_task = tokio::spawn(async move { driver.wait_idle().await });
+
+    let request = Request::get("https://example.org/large").body(()).unwrap();
+    let mut stalled = sender.send_request(request).await.unwrap();
+    stalled.finish().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("large response did not reach upstream")
+        .expect("upstream task stopped");
+    let _response = tokio::time::timeout(Duration::from_secs(3), stalled.recv_response())
+        .await
+        .expect("large response headers timed out")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let request = Request::get("https://example.org/after-timeout")
+        .body(())
+        .unwrap();
+    let mut next = tokio::time::timeout(Duration::from_secs(1), sender.send_request(request))
+        .await
+        .expect("request slot stayed occupied under HTTP/3 downstream backpressure")
+        .expect("follow-up request could not open a stream");
+    next.finish().await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), next.recv_response())
+        .await
+        .expect("follow-up response timed out")
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+
+    endpoint.close(0u32.into(), b"test complete");
+    upstream_task.abort();
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("server shutdown timed out")
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), driver_task).await;
+}
+
+#[tokio::test]
 async fn http3_reset_releases_global_request_capacity_across_connections() {
     let (upstream, mut started_rx, gates, upstream_task) = start_gated_upstream().await;
     let certificate = fixture("localhost-cert.pem")
@@ -578,8 +704,11 @@ async fn http3_reset_releases_global_request_capacity_across_connections() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
+async fn run_stalled_http3_upload_timeout_case(
+    expected_status: http::StatusCode,
+    request_timeout_ms: u64,
+    response_timeout_ms: u64,
+) {
     let (upstream, mut started_rx, upstream_task) = start_immediate_upstream().await;
     let certificate = fixture("localhost-cert.pem")
         .to_string_lossy()
@@ -588,7 +717,7 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .to_string_lossy()
         .replace('\\', "/");
     let config_text = format!(
-        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nbody_idle_timeout_ms = 100\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 1\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 8\n\n[limits]\nbody_idle_timeout_ms = 1000\nrequest_body_timeout_ms = {request_timeout_ms}\nresponse_body_timeout_ms = {response_timeout_ms}\nmax_concurrent_requests = 1\nmax_concurrent_streams_per_connection = 2\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
     );
     let config = Arc::new(Config::parse(&config_text).unwrap());
     let server_tls = tls::load_server_config(&config.tls).unwrap();
@@ -643,28 +772,44 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .await
         .expect("stalled request did not reach upstream")
         .expect("upstream task stopped");
-    let response = tokio::time::timeout(Duration::from_secs(3), stalled.recv_response())
-        .await
-        .expect("stalled request did not time out")
-        .unwrap();
-    assert_eq!(response.status(), http::StatusCode::REQUEST_TIMEOUT);
-    while let Some(_chunk) = stalled.recv_data().await.unwrap() {}
     let mut saw_cancellation_code = false;
-    for _ in 0..8 {
-        match tokio::time::timeout(
-            Duration::from_secs(1),
-            stalled.send_data(Bytes::from(vec![0; 64 * 1024])),
-        )
-        .await
-        .expect("request body cancellation did not reach the client")
-        {
-            Ok(()) => {}
-            Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
-                assert_eq!(code, h3::error::Code::H3_REQUEST_CANCELLED);
-                saw_cancellation_code = true;
-                break;
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            match stalled.send_data(Bytes::from_static(b"trickle")).await {
+                Ok(()) => {}
+                Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
+                    assert_eq!(code, h3::error::Code::H3_REQUEST_CANCELLED);
+                    saw_cancellation_code = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected upload cancellation error: {error:?}"),
             }
-            Err(error) => panic!("unexpected request body cancellation error: {error:?}"),
+        }
+        stalled.recv_response().await
+    })
+    .await
+    .expect("early upstream response did not obey its absolute deadline")
+    .unwrap();
+    assert_eq!(response.status(), expected_status);
+    while let Some(_chunk) = stalled.recv_data().await.unwrap() {}
+    if !saw_cancellation_code {
+        for _ in 0..8 {
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                stalled.send_data(Bytes::from(vec![0; 64 * 1024])),
+            )
+            .await
+            .expect("request body cancellation did not reach the client")
+            {
+                Ok(()) => {}
+                Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
+                    assert_eq!(code, h3::error::Code::H3_REQUEST_CANCELLED);
+                    saw_cancellation_code = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected request body cancellation error: {error:?}"),
+            }
         }
     }
     assert!(
@@ -710,6 +855,16 @@ async fn stalled_http3_upload_times_out_and_releases_request_capacity() {
         .expect("Relay shutdown timed out")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn h3_early_upstream_response_obeys_response_body_timeout() {
+    run_stalled_http3_upload_timeout_case(http::StatusCode::GATEWAY_TIMEOUT, 2000, 200).await;
+}
+
+#[tokio::test]
+async fn h3_stalled_upload_obeys_earlier_request_body_timeout() {
+    run_stalled_http3_upload_timeout_case(http::StatusCode::REQUEST_TIMEOUT, 200, 2000).await;
 }
 
 #[tokio::test]

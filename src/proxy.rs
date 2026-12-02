@@ -546,13 +546,33 @@ async fn serve_http3_connection(
     state: ProxyState,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    if *shutdown.borrow() {
+        connection.close(0u32.into(), b"server shutdown");
+        return;
+    }
+
     let mut builder = h3::server::builder();
     builder.max_field_section_size(state.config.limits.max_header_bytes as u64);
-    let Ok(mut connection) = builder
-        .build::<_, Bytes>(h3_quinn::Connection::new(connection))
-        .await
-    else {
-        return;
+    let transport = connection.clone();
+    let initialization = tokio::time::timeout(
+        Duration::from_millis(state.config.limits.handshake_timeout_ms),
+        builder.build::<_, Bytes>(h3_quinn::Connection::new(connection)),
+    );
+    tokio::pin!(initialization);
+    let mut connection = match tokio::select! {
+        result = &mut initialization => result,
+        _ = shutdown.changed() => {
+            transport.close(0u32.into(), b"server shutdown");
+            return;
+        }
+    } {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            transport.close(0u32.into(), b"HTTP/3 initialization timed out");
+            tracing::debug!("HTTP/3 initialization timed out");
+            return;
+        }
     };
     let mut streams = JoinSet::new();
     loop {

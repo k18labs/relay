@@ -1114,7 +1114,7 @@ where
     {
         return Ok(simple_response(StatusCode::NOT_IMPLEMENTED, true));
     }
-    if !request.uri().path().starts_with('/') {
+    if !config::path_is_unambiguous(request.uri().path()) {
         return Ok(simple_response(StatusCode::BAD_REQUEST, true));
     }
     let hosts: Vec<_> = request.headers().get_all(header::HOST).iter().collect();

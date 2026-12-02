@@ -212,13 +212,12 @@ impl Config {
             let host = normalize_host(&route.host).ok_or_else(|| {
                 ConfigError::Invalid(format!("invalid route host {:?}", route.host))
             })?;
-            if route.path.is_empty()
-                || route.path.len() > 4096
-                || !route.path.starts_with('/')
+            if route.path.len() > 4096
                 || route.path.contains(['?', '#'])
+                || !path_is_unambiguous(&route.path)
             {
                 return Err(ConfigError::Invalid(format!(
-                    "route path must be an absolute path without query or fragment: {:?}",
+                    "route path must be an unambiguous absolute path without percent encoding, backslashes, duplicate separators, dot segments, query, or fragment: {:?}",
                     route.path
                 )));
             }
@@ -249,6 +248,9 @@ impl Config {
     }
 
     pub fn route(&self, host: &str, path: &str) -> Option<&Route> {
+        if !path_is_unambiguous(path) {
+            return None;
+        }
         let host = normalize_host(host)?;
         self.routes
             .iter()
@@ -256,6 +258,15 @@ impl Config {
             .filter(|route| path_matches(path, &route.path))
             .max_by_key(|route| route.path.len())
     }
+}
+
+pub(crate) fn path_is_unambiguous(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains(['%', '\\'])
+        && !path.contains("//")
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "." | ".."))
 }
 
 pub(crate) fn authority_port_is_valid(authority: &Authority) -> bool {

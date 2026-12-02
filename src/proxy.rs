@@ -1198,25 +1198,7 @@ where
         Err(()) => return Ok(simple_response(StatusCode::BAD_REQUEST, true)),
     };
     strip_hop_headers(request.headers_mut());
-    for name in [
-        "forwarded",
-        "x-real-ip",
-        "x-client-ip",
-        "x-cluster-client-ip",
-        "true-client-ip",
-        "x-original-forwarded-for",
-    ] {
-        request.headers_mut().remove(name);
-    }
-    let forwarded: Vec<_> = request
-        .headers()
-        .keys()
-        .filter(|name| name.as_str().starts_with("x-forwarded-"))
-        .cloned()
-        .collect();
-    for name in forwarded {
-        request.headers_mut().remove(name);
-    }
+    strip_untrusted_forwarding_headers(request.headers_mut());
     let Ok(authority) = route.upstream.parse::<Uri>() else {
         return Ok(simple_response(StatusCode::BAD_GATEWAY, true));
     };
@@ -1469,6 +1451,44 @@ fn simple_response(status: StatusCode, close: bool) -> Response<ProxyBody> {
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     response
+}
+
+fn strip_untrusted_forwarding_headers(headers: &mut http::HeaderMap) {
+    let untrusted: Vec<_> = headers
+        .keys()
+        .filter(|name| is_untrusted_forwarding_header(name))
+        .cloned()
+        .collect();
+    for name in untrusted {
+        headers.remove(name);
+    }
+}
+
+fn is_untrusted_forwarding_header(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    if name
+        .split(|character| character == '-' || character == '_')
+        .any(|component| component.starts_with("forwarded"))
+    {
+        return true;
+    }
+
+    let mut components = name.rsplit(|character| character == '-' || character == '_');
+    let last = components.next().unwrap_or_default();
+    if matches!(
+        last,
+        "ip" | "clientip" | "connectingip" | "originatingip" | "realip" | "remoteip" | "socketip"
+    ) {
+        return true;
+    }
+
+    matches!(last, "addr" | "address")
+        && components.next().is_some_and(|component| {
+            matches!(
+                component,
+                "client" | "connecting" | "external" | "originating" | "peer" | "real" | "remote"
+            )
+        })
 }
 
 pub fn strip_hop_headers(headers: &mut http::HeaderMap) {

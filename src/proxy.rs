@@ -1198,25 +1198,7 @@ where
         Err(()) => return Ok(simple_response(StatusCode::BAD_REQUEST, true)),
     };
     strip_hop_headers(request.headers_mut());
-    for name in [
-        "forwarded",
-        "x-real-ip",
-        "x-client-ip",
-        "x-cluster-client-ip",
-        "true-client-ip",
-        "x-original-forwarded-for",
-    ] {
-        request.headers_mut().remove(name);
-    }
-    let forwarded: Vec<_> = request
-        .headers()
-        .keys()
-        .filter(|name| name.as_str().starts_with("x-forwarded-"))
-        .cloned()
-        .collect();
-    for name in forwarded {
-        request.headers_mut().remove(name);
-    }
+    strip_untrusted_forwarding_headers(request.headers_mut());
     let Ok(authority) = route.upstream.parse::<Uri>() else {
         return Ok(simple_response(StatusCode::BAD_GATEWAY, true));
     };
@@ -1235,7 +1217,7 @@ where
     let body_timeout_hit = Arc::new(AtomicBool::new(false));
     let body_timeout_for_error = body_timeout_hit.clone();
     let (parts, body) = request.into_parts();
-    let body = body
+    let body = RequestTrailerPolicyBody::new(body)
         .map_err(|error| -> BoxError { error.into() })
         .boxed_unsync();
     let limited = Limited::new(body, config.limits.max_body_bytes).map_err(move |error| {
@@ -1330,6 +1312,50 @@ fn same_authority(
 ) -> bool {
     config::normalize_host(left.host()) == config::normalize_host(right.host())
         && left.port_u16().unwrap_or(default_port) == right.port_u16().unwrap_or(default_port)
+}
+
+struct RequestTrailerPolicyBody<B> {
+    inner: Pin<Box<B>>,
+}
+
+impl<B> RequestTrailerPolicyBody<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner: Box::pin(inner),
+        }
+    }
+}
+
+impl<B> Unpin for RequestTrailerPolicyBody<B> {}
+
+impl<B> Body for RequestTrailerPolicyBody<B>
+where
+    B: Body,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                let frame = match frame.into_trailers() {
+                    Ok(mut trailers) => {
+                        strip_sensitive_request_trailer_headers(&mut trailers);
+                        Frame::trailers(trailers)
+                    }
+                    Err(frame) => frame,
+                };
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 struct DeadlineBody<B> {
@@ -1499,11 +1525,100 @@ pub fn strip_hop_headers(headers: &mut http::HeaderMap) {
     }
 }
 
+fn strip_untrusted_forwarding_headers(headers: &mut http::HeaderMap) {
+    for name in [
+        "forwarded",
+        "x-real-ip",
+        "x-client-ip",
+        "x-cluster-client-ip",
+        "true-client-ip",
+        "x-original-forwarded-for",
+    ] {
+        headers.remove(name);
+    }
+    let forwarded: Vec<_> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-forwarded-"))
+        .cloned()
+        .collect();
+    for name in forwarded {
+        headers.remove(name);
+    }
+}
+
+fn strip_sensitive_request_trailer_headers(headers: &mut http::HeaderMap) {
+    strip_hop_headers(headers);
+    strip_untrusted_forwarding_headers(headers);
+    for name in [
+        header::AUTHORIZATION,
+        header::CONTENT_LENGTH,
+        header::COOKIE,
+        header::HOST,
+    ] {
+        headers.remove(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::{collections::VecDeque, sync::atomic::AtomicBool};
     use tokio::net::TcpStream;
+
+    struct TestBody {
+        frames: VecDeque<Frame<Bytes>>,
+    }
+
+    impl Body for TestBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.get_mut().frames.pop_front().map(Ok))
+        }
+    }
+
+    #[tokio::test]
+    async fn request_trailer_policy_strips_sensitive_fields_and_preserves_application_data() {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert(header::CONNECTION, HeaderValue::from_static("x-secret"));
+        trailers.insert("x-secret", HeaderValue::from_static("hidden"));
+        trailers.insert("forwarded", HeaderValue::from_static("for=203.0.113.8"));
+        trailers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.8"));
+        trailers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
+        trailers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("7"));
+        trailers.insert(header::COOKIE, HeaderValue::from_static("session=secret"));
+        trailers.insert(header::HOST, HeaderValue::from_static("attacker.example"));
+        trailers.insert("content-digest", HeaderValue::from_static("sha-256=:YWJjZA==:"));
+        let body = TestBody {
+            frames: VecDeque::from([
+                Frame::data(Bytes::from_static(b"payload")),
+                Frame::trailers(trailers),
+            ]),
+        };
+        let mut body = RequestTrailerPolicyBody::new(body);
+
+        let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(data, Bytes::from_static(b"payload"));
+        let trailers = body.frame().await.unwrap().unwrap().into_trailers().unwrap();
+
+        for name in [
+            "connection",
+            "x-secret",
+            "forwarded",
+            "x-forwarded-for",
+            "authorization",
+            "content-length",
+            "cookie",
+            "host",
+        ] {
+            assert!(!trailers.contains_key(name), "retained sensitive trailer {name}");
+        }
+        assert_eq!(trailers["content-digest"], "sha-256=:YWJjZA==:");
+    }
 
     #[tokio::test]
     async fn accept_retries_after_a_transient_listener_error() {

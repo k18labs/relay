@@ -171,4 +171,42 @@ fn selects_the_longest_path_prefix_on_a_segment_boundary() {
         "/api"
     );
     assert_eq!(config.route("example.org", "/apix").unwrap().path, "/");
+    assert_eq!(
+        config
+            .route("example.org", "/api/.well-known/service")
+            .unwrap()
+            .path,
+        "/api"
+    );
+}
+
+#[test]
+fn rejects_ambiguous_configured_route_paths() {
+    for path in [
+        "/api/../admin",
+        "/api/%2e%2e/admin",
+        "/api/%2fadmin",
+        "/api//admin",
+        r"/api\admin",
+    ] {
+        let input = VALID.replace("path = \"/\"", &format!("path = {path:?}"));
+        assert!(Config::parse(&input).is_err(), "path={path}");
+    }
+}
+
+#[test]
+fn does_not_route_ambiguous_request_paths() {
+    let config = Config::parse(VALID).expect("valid config");
+    for path in [
+        "/allowed/../sensitive",
+        "/allowed/%2e%2e/sensitive",
+        "/allowed/%2fsensitive",
+        "/allowed/%5csensitive",
+        "/allowed/%252e%252e/sensitive",
+        "/allowed//sensitive",
+        r"/allowed\..\sensitive",
+        "/%61dmin",
+    ] {
+        assert!(config.route("example.org", path).is_none(), "path={path}");
+    }
 }

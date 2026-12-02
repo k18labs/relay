@@ -21,7 +21,7 @@ cargo run -- run --config relay.example.toml
 
 TLS is enabled by default. Set `tls.certificate` and `tls.private_key` to PEM files. With TLS enabled, HTTP/2 is negotiated over TCP and HTTP/3 binds UDP on the same numeric port as `server.listen`; both transports use the same configured routes and limits. Set `server.tls = false` only for local plaintext development. HTTPS upstream certificates and hostnames are verified using the system-independent WebPKI roots plus optional configured CA files.
 
-Routes match a normalized host and a segment-boundary path prefix; the longest matching path wins. Upstream destinations come only from configuration. `CONNECT` and protocol upgrades return 501. Forwarded client identity headers are stripped rather than trusted or generated.
+Routes match a normalized host and an unambiguous segment-boundary path prefix; the longest matching path wins. Request paths containing percent encoding, backslashes, duplicate separators, or `.` and `..` segments return 400 before route selection. Upstream destinations come only from configuration. `CONNECT` and protocol upgrades return 501. Forwarded client identity headers are stripped rather than trusted or generated.
 
 See [configuration](docs/CONFIGURATION.md), [design](DESIGN.md), [threat model](docs/THREAT_MODEL.md), [benchmark report](docs/BENCHMARKS.md), [testing](docs/TESTING.md), and [roadmap](ROADMAP.md).
 

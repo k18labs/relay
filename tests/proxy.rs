@@ -48,10 +48,19 @@ async fn start_relay(upstream: std::net::SocketAddr) -> std::net::SocketAddr {
 }
 
 async fn request(addr: std::net::SocketAddr, host: &str, extra: &str) -> String {
+    request_target(addr, "/hello", host, extra).await
+}
+
+async fn request_target(
+    addr: std::net::SocketAddr,
+    target: &str,
+    host: &str,
+    extra: &str,
+) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(
-            format!("GET /hello HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n")
+            format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await
@@ -227,20 +236,49 @@ async fn forwards_to_the_fixed_upstream_and_strips_connection_named_headers() {
             .unwrap();
     });
     let relay = start_relay(upstream_addr).await;
-    let response = request(
+    let response = request_target(
         relay,
+        "/hello/items?view=full%20list",
         "example.org",
         "Connection: x-secret\r\nx-secret: hidden\r\nX-Forwarded-For: 203.0.113.8\r\nX-Forwarded-By: proxy.attacker\r\nX-Real-IP: 203.0.113.8\r\nForwarded: for=203.0.113.8\r\n",
     )
     .await;
     assert!(response.contains("200 OK"));
     let forwarded = rx.await.unwrap().to_ascii_lowercase();
-    assert!(forwarded.contains("get /hello http/1.1"));
+    assert!(forwarded.contains("get /hello/items?view=full%20list http/1.1"));
     assert!(!forwarded.contains("x-secret"));
     assert!(!forwarded.contains("x-forwarded-for"));
     assert!(!forwarded.contains("x-forwarded-by"));
     assert!(!forwarded.contains("x-real-ip"));
     assert!(!forwarded.contains("forwarded:"));
+}
+
+#[tokio::test]
+async fn rejects_ambiguous_paths_before_contacting_an_upstream() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = start_relay(upstream.local_addr().unwrap()).await;
+
+    for target in [
+        "/allowed/../sensitive",
+        "/allowed/%2e%2e/sensitive",
+        "/allowed/%2fsensitive",
+        "/allowed/%5csensitive",
+        "/allowed/%252e%252e/sensitive",
+        "/allowed//sensitive",
+        r"/allowed\..\sensitive",
+        "/%61dmin",
+    ] {
+        let response = request_target(relay_addr, target, "example.org", "").await;
+        assert!(
+            response.contains("400"),
+            "target={target}, unexpected response: {response}"
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), upstream.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

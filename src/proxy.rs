@@ -571,7 +571,9 @@ async fn serve_http3_connection(
             request = connection.accept() => match request {
                 Ok(Some(resolver)) => {
                     let state = state.clone();
-                    streams.spawn(async move {
+                    let request_permit = state.request_permits.clone().try_acquire_owned().ok();
+                    let admitted = request_permit.is_some();
+                    let request = async move {
                         let resolved = tokio::time::timeout(
                             Duration::from_millis(state.config.limits.header_timeout_ms),
                             resolver.resolve_request(),
@@ -604,9 +606,15 @@ async fn serve_http3_connection(
                             receive_stream,
                             received_body_bytes,
                             state,
+                            request_permit,
                         ).await;
                         tracing::debug!(stream_id = %stream_id, "HTTP/3 request response completed");
-                    });
+                    };
+                    if admitted {
+                        streams.spawn(request);
+                    } else {
+                        request.await;
+                    }
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -651,6 +659,7 @@ async fn handle_http3_request<S, R, B>(
     receive_stream: SharedH3ReceiveStream<R>,
     received_body_bytes: Arc<AtomicUsize>,
     state: ProxyState,
+    request_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) where
     S: h3::quic::SendStream<Bytes> + Send + 'static,
     R: h3::quic::RecvStream + Send + 'static,
@@ -660,51 +669,56 @@ async fn handle_http3_request<S, R, B>(
     let write_timeout = Duration::from_millis(state.config.limits.downstream_write_timeout_ms);
     let request_body_deadline =
         Instant::now() + Duration::from_millis(state.config.limits.request_body_timeout_ms);
-    let mut request_permit = state.request_permits.clone().try_acquire_owned().ok();
+    let mut request_permit = request_permit;
     let mut response = match request_permit {
         Some(_) => match forward(request, state.clone(), true).await {
             Ok(response) => response,
             Err(never) => match never {},
         },
-        None => simple_response(StatusCode::SERVICE_UNAVAILABLE, false),
+        None => {
+            stop_http3_request_body(&receive_stream).await;
+            simple_response(StatusCode::SERVICE_UNAVAILABLE, false)
+        }
     };
     let mut response_body_deadline = response
         .extensions()
         .get::<ResponseBodyDeadline>()
         .map(|deadline| deadline.0);
-    match drain_http3_request_body(
-        &receive_stream,
-        &received_body_bytes,
-        state.config.limits.max_body_bytes,
-        Duration::from_millis(state.config.limits.body_idle_timeout_ms),
-        request_body_deadline,
-        response_body_deadline,
-    )
-    .await
-    {
-        Ok(()) => {}
-        Err(H3BodyDrainError::TooLarge) => {
-            response = simple_response(StatusCode::PAYLOAD_TOO_LARGE, false);
-            response_body_deadline = None;
-        }
-        Err(H3BodyDrainError::Stream(error)) => {
-            tracing::debug!(error = %error, "HTTP/3 request body drain failed");
-            stop_http3_request_body(&receive_stream).await;
-            response = simple_response(StatusCode::BAD_REQUEST, false);
-            response_body_deadline = None;
-        }
-        Err(H3BodyDrainError::RequestTimedOut) => {
-            tracing::debug!("HTTP/3 request body drain timed out");
-            stop_http3_request_body(&receive_stream).await;
-            response = simple_response(StatusCode::REQUEST_TIMEOUT, false);
-            response_body_deadline = None;
-        }
-        Err(H3BodyDrainError::ResponseTimedOut) => {
-            tracing::debug!("HTTP/3 request body drain exceeded the response body deadline");
-            drop(request_permit.take());
-            stop_http3_request_body(&receive_stream).await;
-            response = simple_response(StatusCode::GATEWAY_TIMEOUT, false);
-            response_body_deadline = None;
+    if request_permit.is_some() {
+        match drain_http3_request_body(
+            &receive_stream,
+            &received_body_bytes,
+            state.config.limits.max_body_bytes,
+            Duration::from_millis(state.config.limits.body_idle_timeout_ms),
+            request_body_deadline,
+            response_body_deadline,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(H3BodyDrainError::TooLarge) => {
+                response = simple_response(StatusCode::PAYLOAD_TOO_LARGE, false);
+                response_body_deadline = None;
+            }
+            Err(H3BodyDrainError::Stream(error)) => {
+                tracing::debug!(error = %error, "HTTP/3 request body drain failed");
+                stop_http3_request_body(&receive_stream).await;
+                response = simple_response(StatusCode::BAD_REQUEST, false);
+                response_body_deadline = None;
+            }
+            Err(H3BodyDrainError::RequestTimedOut) => {
+                tracing::debug!("HTTP/3 request body drain timed out");
+                stop_http3_request_body(&receive_stream).await;
+                response = simple_response(StatusCode::REQUEST_TIMEOUT, false);
+                response_body_deadline = None;
+            }
+            Err(H3BodyDrainError::ResponseTimedOut) => {
+                tracing::debug!("HTTP/3 request body drain exceeded the response body deadline");
+                drop(request_permit.take());
+                stop_http3_request_body(&receive_stream).await;
+                response = simple_response(StatusCode::GATEWAY_TIMEOUT, false);
+                response_body_deadline = None;
+            }
         }
     }
     let (parts, mut body) = response.into_parts();

@@ -212,7 +212,7 @@ async fn successful_and_client_failure_logs_exclude_sensitive_request_values() {
 }
 
 #[tokio::test]
-async fn forwards_to_the_fixed_upstream_and_strips_connection_named_headers() {
+async fn forwards_to_the_fixed_upstream_and_strips_untrusted_proxy_headers() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -230,17 +230,38 @@ async fn forwards_to_the_fixed_upstream_and_strips_connection_named_headers() {
     let response = request(
         relay,
         "example.org",
-        "Connection: x-secret\r\nx-secret: hidden\r\nX-Forwarded-For: 203.0.113.8\r\nX-Forwarded-By: proxy.attacker\r\nX-Real-IP: 203.0.113.8\r\nForwarded: for=203.0.113.8\r\n",
+        concat!(
+            "Connection: x-secret\r\n",
+            "x-secret: hidden\r\n",
+            "X-Forwarded-For: 203.0.113.8\r\n",
+            "X-Forwarded-By: proxy.attacker\r\n",
+            "X-Real-IP: 203.0.113.8\r\n",
+            "Forwarded: for=203.0.113.8\r\n",
+            "CF-Connecting-IP: 203.0.113.8\r\n",
+            "FASTLY-CLIENT-IP: 203.0.113.8\r\n",
+            "X-Envoy-External-Address: 203.0.113.8\r\n",
+            "Acme-Client-IP: 203.0.113.8\r\n",
+            "X-Application-Context: tenant-42\r\n",
+        ),
     )
     .await;
     assert!(response.contains("200 OK"));
     let forwarded = rx.await.unwrap().to_ascii_lowercase();
     assert!(forwarded.contains("get /hello http/1.1"));
-    assert!(!forwarded.contains("x-secret"));
-    assert!(!forwarded.contains("x-forwarded-for"));
-    assert!(!forwarded.contains("x-forwarded-by"));
-    assert!(!forwarded.contains("x-real-ip"));
-    assert!(!forwarded.contains("forwarded:"));
+    for name in [
+        "x-secret",
+        "x-forwarded-for",
+        "x-forwarded-by",
+        "x-real-ip",
+        "forwarded:",
+        "cf-connecting-ip",
+        "fastly-client-ip",
+        "x-envoy-external-address",
+        "acme-client-ip",
+    ] {
+        assert!(!forwarded.contains(name), "forwarded {name}");
+    }
+    assert!(forwarded.contains("x-application-context: tenant-42"));
 }
 
 #[tokio::test]

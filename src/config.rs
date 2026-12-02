@@ -6,6 +6,7 @@ use thiserror::Error;
 
 const MAX_REQUEST_BODY_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_RESPONSE_BODY_TIMEOUT_MS: u64 = 86_400_000;
+const MAX_HTTP2_CONNECTION_LIFETIME_MS: u64 = 86_400_000;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -64,6 +65,7 @@ pub struct Limits {
     pub max_concurrent_tls_handshakes: usize,
     pub header_timeout_ms: u64,
     pub handshake_timeout_ms: u64,
+    pub http2_max_connection_lifetime_ms: u64,
     pub connect_timeout_ms: u64,
     pub response_timeout_ms: u64,
     pub body_idle_timeout_ms: u64,
@@ -86,6 +88,7 @@ impl Default for Limits {
             max_concurrent_tls_handshakes: 128,
             header_timeout_ms: 5_000,
             handshake_timeout_ms: 5_000,
+            http2_max_connection_lifetime_ms: 3_600_000,
             connect_timeout_ms: 5_000,
             response_timeout_ms: 30_000,
             body_idle_timeout_ms: 30_000,
@@ -179,6 +182,7 @@ impl Config {
         }
         if self.limits.header_timeout_ms == 0
             || self.limits.handshake_timeout_ms == 0
+            || self.limits.http2_max_connection_lifetime_ms == 0
             || self.limits.connect_timeout_ms == 0
             || self.limits.response_timeout_ms == 0
             || self.limits.body_idle_timeout_ms == 0
@@ -200,6 +204,11 @@ impl Config {
         if self.limits.response_body_timeout_ms > MAX_RESPONSE_BODY_TIMEOUT_MS {
             return Err(ConfigError::Invalid(format!(
                 "limits.response_body_timeout_ms must not exceed {MAX_RESPONSE_BODY_TIMEOUT_MS}"
+            )));
+        }
+        if self.limits.http2_max_connection_lifetime_ms > MAX_HTTP2_CONNECTION_LIFETIME_MS {
+            return Err(ConfigError::Invalid(format!(
+                "limits.http2_max_connection_lifetime_ms must not exceed {MAX_HTTP2_CONNECTION_LIFETIME_MS}"
             )));
         }
         if self.limits.max_idle_upstream_per_host > 256 {

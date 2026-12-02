@@ -49,12 +49,10 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.96.0
-          targets: ${{ matrix.target }}
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.96.0 --profile minimal --target "${{ matrix.target }}"
       - name: Build locked release binary
-        run: cargo build --locked --release --target "${{ matrix.target }}"
+        run: cargo +1.96.0 build --locked --release --target "${{ matrix.target }}"
       - name: Package binary and checksums
         shell: bash
         run: |

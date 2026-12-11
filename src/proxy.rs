@@ -1283,11 +1283,7 @@ fn enforce_http1_response_deadline(
     response: Response<ProxyBody>,
     response_deadlines: Http1ResponseDeadlines,
 ) -> Response<ProxyBody> {
-    let Some(deadline) = response
-        .extensions()
-        .get::<ResponseBodyDeadline>()
-        .copied()
-    else {
+    let Some(deadline) = response.extensions().get::<ResponseBodyDeadline>().copied() else {
         return response;
     };
     let (parts, body) = response.into_parts();

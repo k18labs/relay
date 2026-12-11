@@ -10,7 +10,7 @@ Configuration is parsed, validated, and TLS material loaded before listener bind
 
 Bodies stream through byte limits. Header sizes/counts, connection establishment, response start, body idle progress, total inbound request-body duration, idle keep-alive header reads, upstream pool idle time, and shutdown are time-bounded. HTTP/2 and HTTP/3 use a configured per-connection stream bound. Route selection uses the HTTP/1 Host field or the HTTP/2/3 authority, normalized host matching, and the longest segment-boundary path prefix. Unknown hosts receive 421; upstream failures receive 502. `CONNECT` and upgrades receive 501.
 
-Hop-by-hop fields and values named by `Connection` are stripped. Untrusted forwarding fields are removed; Relay does not currently create replacement client identity headers. Logs avoid request details and secrets.
+Hop-by-hop fields and values named by `Connection` are stripped. Untrusted forwarding fields are removed; Relay does not currently create replacement client identity headers. The same policy applies to request trailers, which also discard routing, framing, and credential fields while preserving ordinary application trailers. Logs avoid request details and secrets.
 
 ## Trust boundaries
 

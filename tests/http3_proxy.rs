@@ -159,6 +159,27 @@ async fn connect_http3_client(
     (sender, driver_task)
 }
 
+fn http3_client_endpoint(max_concurrent_uni_streams: Option<u32>) -> quinn::Endpoint {
+    let mut client_tls = (*tls::build_upstream_client_config(&TlsConfig {
+        certificate: None,
+        private_key: None,
+        upstream_ca_files: vec![fixture("test-ca.pem")],
+    })
+    .unwrap())
+    .clone();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client_tls)).unwrap();
+    let mut client_config = quinn::ClientConfig::new(Arc::new(crypto));
+    if let Some(limit) = max_concurrent_uni_streams {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(limit));
+        client_config.transport_config(Arc::new(transport));
+    }
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(client_config);
+    endpoint
+}
+
 async fn read_complete_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
@@ -341,6 +362,127 @@ async fn serves_http3_and_forwards_to_the_configured_upstream() {
         .expect("server shutdown timed out")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn http3_initialization_timeout_releases_connection_capacity() {
+    let (upstream, upstream_task) = start_http_upstream().await;
+    let certificate = fixture("localhost-cert.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let private_key = fixture("localhost-key.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let config_text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 1\n\n[limits]\nhandshake_timeout_ms = 100\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream}\"\n"
+    );
+    let config = Arc::new(Config::parse(&config_text).unwrap());
+    let server_tls = tls::load_server_config(&config.tls).unwrap();
+    let client_tls = tls::build_upstream_client_config(&config.tls).unwrap();
+    let listener = TcpListener::bind(config.server.listen).await.unwrap();
+    let relay_address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(proxy::serve_with_tls(
+        listener,
+        config,
+        Some(server_tls),
+        client_tls,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let stalled_endpoint = http3_client_endpoint(Some(0));
+    let stalled_connection = tokio::time::timeout(
+        Duration::from_secs(3),
+        stalled_endpoint
+            .connect(relay_address, "localhost")
+            .unwrap(),
+    )
+    .await
+    .expect("QUIC handshake timed out")
+    .expect("QUIC connection failed");
+    tokio::time::timeout(Duration::from_secs(1), stalled_connection.closed())
+        .await
+        .expect("HTTP/3 initialization exceeded the configured deadline");
+
+    let endpoint = http3_client_endpoint(None);
+    let (mut sender, driver_task) = connect_http3_client(&endpoint, relay_address).await;
+    let request = Request::get("https://example.org/after-initialization-timeout")
+        .body(())
+        .unwrap();
+    let mut stream = sender.send_request(request).await.unwrap();
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        while chunk.has_remaining() {
+            let part = chunk.chunk();
+            body.extend_from_slice(part);
+            let count = part.len();
+            chunk.advance(count);
+        }
+    }
+    assert_eq!(body, vec![b'x'; 1024]);
+
+    stalled_endpoint.close(0u32.into(), b"test complete");
+    endpoint.close(0u32.into(), b"test complete");
+    tokio::time::timeout(Duration::from_secs(3), driver_task)
+        .await
+        .expect("HTTP/3 client driver shutdown timed out")
+        .unwrap();
+    upstream_task.abort();
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("Relay shutdown timed out")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_pending_http3_initialization() {
+    let certificate = fixture("localhost-cert.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let private_key = fixture("localhost-key.pem")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let config_text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 1\n\n[limits]\nhandshake_timeout_ms = 10000\nshutdown_timeout_ms = 3000\n\n[tls]\ncertificate = \"{certificate}\"\nprivate_key = \"{private_key}\"\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://127.0.0.1:3000\"\n"
+    );
+    let config = Arc::new(Config::parse(&config_text).unwrap());
+    let server_tls = tls::load_server_config(&config.tls).unwrap();
+    let client_tls = tls::build_upstream_client_config(&config.tls).unwrap();
+    let listener = TcpListener::bind(config.server.listen).await.unwrap();
+    let relay_address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(proxy::serve_with_tls(
+        listener,
+        config,
+        Some(server_tls),
+        client_tls,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let endpoint = http3_client_endpoint(Some(0));
+    let _stalled_connection = tokio::time::timeout(
+        Duration::from_secs(3),
+        endpoint.connect(relay_address, "localhost").unwrap(),
+    )
+    .await
+    .expect("QUIC handshake timed out")
+    .expect("QUIC connection failed");
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), server_task)
+        .await
+        .expect("shutdown waited for the HTTP/3 initialization deadline")
+        .unwrap()
+        .unwrap();
+    endpoint.close(0u32.into(), b"test complete");
 }
 
 #[tokio::test]

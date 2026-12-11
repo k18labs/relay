@@ -1588,11 +1588,17 @@ mod tests {
         trailers.insert("x-secret", HeaderValue::from_static("hidden"));
         trailers.insert("forwarded", HeaderValue::from_static("for=203.0.113.8"));
         trailers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.8"));
-        trailers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
+        trailers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret"),
+        );
         trailers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("7"));
         trailers.insert(header::COOKIE, HeaderValue::from_static("session=secret"));
         trailers.insert(header::HOST, HeaderValue::from_static("attacker.example"));
-        trailers.insert("content-digest", HeaderValue::from_static("sha-256=:YWJjZA==:"));
+        trailers.insert(
+            "content-digest",
+            HeaderValue::from_static("sha-256=:YWJjZA==:"),
+        );
         let body = TestBody {
             frames: VecDeque::from([
                 Frame::data(Bytes::from_static(b"payload")),
@@ -1603,7 +1609,13 @@ mod tests {
 
         let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(data, Bytes::from_static(b"payload"));
-        let trailers = body.frame().await.unwrap().unwrap().into_trailers().unwrap();
+        let trailers = body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
 
         for name in [
             "connection",
@@ -1615,7 +1627,10 @@ mod tests {
             "cookie",
             "host",
         ] {
-            assert!(!trailers.contains_key(name), "retained sensitive trailer {name}");
+            assert!(
+                !trailers.contains_key(name),
+                "retained sensitive trailer {name}"
+            );
         }
         assert_eq!(trailers["content-digest"], "sha-256=:YWJjZA==:");
     }

@@ -582,9 +582,8 @@ async fn serve_http2<I>(
         .max_pending_accept_reset_streams(Some(16))
         .max_send_buf_size(16 * 1024);
     let connection = builder.serve_connection(io, service);
-    let idle_timeout = activity.wait_for_idle_timeout(Duration::from_millis(
-        state.config.limits.header_timeout_ms,
-    ));
+    let idle_timeout = activity
+        .wait_for_idle_timeout(Duration::from_millis(state.config.limits.header_timeout_ms));
     let max_lifetime = tokio::time::sleep(Duration::from_millis(
         state.config.limits.http2_max_connection_lifetime_ms,
     ));

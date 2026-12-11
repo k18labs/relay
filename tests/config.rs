@@ -115,22 +115,15 @@ fn defaults_http2_connection_lifetime_to_one_hour() {
 
 #[test]
 fn accepts_http2_connection_lifetime_up_to_one_day() {
-    let input = format!(
-        "{VALID}\n[limits]\nhttp2_max_connection_lifetime_ms = 86400000\n"
-    );
+    let input = format!("{VALID}\n[limits]\nhttp2_max_connection_lifetime_ms = 86400000\n");
     let config = Config::parse(&input).expect("bounded HTTP/2 connection lifetime");
-    assert_eq!(
-        config.limits.http2_max_connection_lifetime_ms,
-        86_400_000
-    );
+    assert_eq!(config.limits.http2_max_connection_lifetime_ms, 86_400_000);
 }
 
 #[test]
 fn rejects_http2_connection_lifetimes_outside_supported_bounds() {
     for timeout in [0, 86_400_001, u64::MAX] {
-        let input = format!(
-            "{VALID}\n[limits]\nhttp2_max_connection_lifetime_ms = {timeout}\n"
-        );
+        let input = format!("{VALID}\n[limits]\nhttp2_max_connection_lifetime_ms = {timeout}\n");
         assert!(
             Config::parse(&input).is_err(),
             "http2_max_connection_lifetime_ms={timeout}"

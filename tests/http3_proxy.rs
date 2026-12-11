@@ -576,7 +576,7 @@ async fn http3_backpressure_total_body_deadline_releases_request_capacity() {
 }
 
 #[tokio::test]
-async fn http3_reset_releases_global_request_capacity_across_connections() {
+async fn http3_rejection_stops_body_and_reset_releases_global_capacity() {
     let (upstream, mut started_rx, gates, upstream_task) = start_gated_upstream().await;
     let certificate = fixture("localhost-cert.pem")
         .to_string_lossy()
@@ -628,19 +628,42 @@ async fn http3_reset_releases_global_request_capacity_across_connections() {
         .expect("reset request did not reach upstream")
         .expect("upstream task stopped");
 
-    let request = Request::get("https://example.org/while-at-cap")
+    let request = Request::post("https://example.org/while-at-cap")
         .body(())
         .unwrap();
     let mut rejected = second_sender.send_request(request).await.unwrap();
-    rejected.finish().await.unwrap();
+    rejected
+        .send_data(Bytes::from_static(b"unfinished rejected upload"))
+        .await
+        .unwrap();
     let response = tokio::time::timeout(Duration::from_secs(3), rejected.recv_response())
         .await
-        .expect("request at global capacity did not receive a response")
+        .expect("unfinished request at global capacity did not receive a response")
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     while let Some(mut chunk) = rejected.recv_data().await.unwrap() {
         chunk.advance(chunk.remaining());
     }
+    let cancellation = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rejected
+                .send_data(Bytes::from_static(b"more rejected body data"))
+                .await
+            {
+                Ok(()) => tokio::task::yield_now().await,
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .expect("rejected request body was not stopped");
+    assert!(matches!(
+        cancellation,
+        h3::error::StreamError::RemoteTerminate {
+            code: h3::error::Code::H3_REQUEST_CANCELLED,
+            ..
+        }
+    ));
     assert!(
         tokio::time::timeout(Duration::from_millis(100), started_rx.recv())
             .await

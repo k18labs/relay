@@ -17,7 +17,7 @@ use http::{
     Request, Response, StatusCode, Uri,
     header::{self, HeaderName, HeaderValue},
 };
-use http_body::{Body, Frame};
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
 use hyper::service::service_fn;
 use hyper_rustls::HttpsConnectorBuilder;
@@ -82,6 +82,130 @@ impl RequestPermitLease {
                 _ = &mut released => {},
             }
         });
+    }
+}
+
+struct Http2ActivityState {
+    active_streams: AtomicUsize,
+    generation: AtomicUsize,
+    changed: Notify,
+}
+
+#[derive(Clone)]
+struct Http2ConnectionActivity {
+    state: Arc<Http2ActivityState>,
+}
+
+impl Http2ConnectionActivity {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Http2ActivityState {
+                active_streams: AtomicUsize::new(0),
+                generation: AtomicUsize::new(0),
+                changed: Notify::new(),
+            }),
+        }
+    }
+
+    fn begin_stream(&self) -> Http2StreamActivity {
+        self.state.active_streams.fetch_add(1, Ordering::AcqRel);
+        self.state.generation.fetch_add(1, Ordering::Release);
+        self.state.changed.notify_one();
+        Http2StreamActivity {
+            connection: self.clone(),
+        }
+    }
+
+    async fn wait_for_idle_timeout(&self, timeout: Duration) {
+        loop {
+            let changed = self.state.changed.notified();
+            tokio::pin!(changed);
+            let generation = self.state.generation.load(Ordering::Acquire);
+            if self.state.active_streams.load(Ordering::Acquire) == 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(timeout) => {
+                        if self.state.active_streams.load(Ordering::Acquire) == 0
+                            && self.state.generation.load(Ordering::Acquire) == generation
+                        {
+                            return;
+                        }
+                    }
+                    _ = &mut changed => {}
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+}
+
+struct Http2StreamActivity {
+    connection: Http2ConnectionActivity,
+}
+
+impl Drop for Http2StreamActivity {
+    fn drop(&mut self) {
+        let previous = self
+            .connection
+            .state
+            .active_streams
+            .fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0);
+        self.connection
+            .state
+            .generation
+            .fetch_add(1, Ordering::Release);
+        self.connection.state.changed.notify_one();
+    }
+}
+
+struct Http2TrackedBody<B> {
+    inner: Pin<Box<B>>,
+    activity: Option<Http2StreamActivity>,
+}
+
+impl<B> Http2TrackedBody<B> {
+    fn new(inner: B, activity: Http2StreamActivity) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            activity: Some(activity),
+        }
+    }
+}
+
+impl<B> Unpin for Http2TrackedBody<B> {}
+
+impl<B> Body for Http2TrackedBody<B>
+where
+    B: Body,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(None) => {
+                this.activity.take();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.activity.take();
+                Poll::Ready(Some(Err(error)))
+            }
+            result => result,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.as_ref().get_ref().is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.as_ref().get_ref().size_hint()
     }
 }
 
@@ -436,8 +560,18 @@ async fn serve_http2<I>(
         stream,
         Duration::from_millis(state.config.limits.downstream_write_timeout_ms),
     ));
+    let activity = Http2ConnectionActivity::new();
     let service_state = state.clone();
-    let service = service_fn(move |request| forward(request, service_state.clone(), false));
+    let service_activity = activity.clone();
+    let service = service_fn(move |request| {
+        let state = service_state.clone();
+        let stream_activity = service_activity.begin_stream();
+        async move {
+            forward(request, state, false).await.map(|response| {
+                response.map(|body| Http2TrackedBody::new(body, stream_activity).boxed_unsync())
+            })
+        }
+    });
     let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     builder
         .timer(TokioTimer::new())
@@ -448,12 +582,25 @@ async fn serve_http2<I>(
         .max_pending_accept_reset_streams(Some(16))
         .max_send_buf_size(16 * 1024);
     let connection = builder.serve_connection(io, service);
+    let idle_timeout = activity
+        .wait_for_idle_timeout(Duration::from_millis(state.config.limits.header_timeout_ms));
+    let max_lifetime = tokio::time::sleep(Duration::from_millis(
+        state.config.limits.http2_max_connection_lifetime_ms,
+    ));
     tokio::pin!(connection);
+    tokio::pin!(idle_timeout);
+    tokio::pin!(max_lifetime);
     tokio::select! {
         result = &mut connection => {
             if let Err(error) = result {
                 tracing::debug!(error = %error, "HTTP/2 connection ended");
             }
+        }
+        _ = &mut idle_timeout => {
+            tracing::debug!("HTTP/2 connection idle timeout");
+        }
+        _ = &mut max_lifetime => {
+            tracing::debug!("HTTP/2 connection maximum lifetime reached");
         }
         result = shutdown.changed() => {
             if result.is_ok() && *shutdown.borrow() {

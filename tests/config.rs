@@ -108,6 +108,30 @@ fn defaults_response_body_timeout_to_one_hour() {
 }
 
 #[test]
+fn defaults_http2_connection_lifetime_to_one_hour() {
+    let config = Config::parse(VALID).expect("valid config");
+    assert_eq!(config.limits.http2_max_connection_lifetime_ms, 3_600_000);
+}
+
+#[test]
+fn accepts_http2_connection_lifetime_up_to_one_day() {
+    let input = format!("{VALID}\n[limits]\nhttp2_max_connection_lifetime_ms = 86400000\n");
+    let config = Config::parse(&input).expect("bounded HTTP/2 connection lifetime");
+    assert_eq!(config.limits.http2_max_connection_lifetime_ms, 86_400_000);
+}
+
+#[test]
+fn rejects_http2_connection_lifetimes_outside_supported_bounds() {
+    for timeout in [0, 86_400_001, u64::MAX] {
+        let input = format!("{VALID}\n[limits]\nhttp2_max_connection_lifetime_ms = {timeout}\n");
+        assert!(
+            Config::parse(&input).is_err(),
+            "http2_max_connection_lifetime_ms={timeout}"
+        );
+    }
+}
+
+#[test]
 fn accepts_response_body_timeout_up_to_one_day() {
     let input = format!("{VALID}\n[limits]\nresponse_body_timeout_ms = 86400000\n");
     let config = Config::parse(&input).expect("bounded response body timeout");

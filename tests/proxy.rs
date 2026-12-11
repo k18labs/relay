@@ -632,6 +632,78 @@ async fn times_out_stalled_client_writes_and_releases_request_capacity() {
 }
 
 #[tokio::test]
+async fn absolute_response_deadline_closes_paced_client_and_releases_connection_capacity() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let (response_started_tx, response_started_rx) = tokio::sync::oneshot::channel();
+    let upstream_task = tokio::spawn(async move {
+        let (mut first, _) = upstream.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let _ = first.read(&mut request).await;
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 67108864\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = response_started_tx.send(());
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..1024 {
+            if first.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+
+        let (mut second, _) = tokio::time::timeout(Duration::from_secs(2), upstream.accept())
+            .await
+            .expect("the absolute response deadline should release connection capacity")
+            .unwrap();
+        let mut request = [0; 1024];
+        let _ = second.read(&mut request).await;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let text = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nmax_connections = 1\ntls = false\n\n[limits]\nmax_body_bytes = 134217728\nbody_idle_timeout_ms = 2000\nresponse_body_timeout_ms = 150\ndownstream_write_timeout_ms = 2000\n\n[[routes]]\nhost = \"example.org\"\npath = \"/\"\nupstream = \"http://{upstream_addr}\"\n"
+    );
+    let config = Arc::new(Config::parse(&text).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    drop(tokio::spawn(proxy::serve(
+        listener,
+        config,
+        std::future::pending::<()>(),
+    )));
+
+    let mut slow_client = TcpStream::connect(relay_addr).await.unwrap();
+    slow_client
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+        .await
+        .unwrap();
+    response_started_rx.await.unwrap();
+    let pacing_task = tokio::spawn(async move {
+        let mut byte = [0; 1];
+        loop {
+            match slow_client.read(&mut byte).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let recovered = request(relay_addr, "example.org", "").await;
+    assert!(
+        recovered.contains("200 OK"),
+        "connection capacity remained occupied: {recovered}"
+    );
+    assert!(recovered.ends_with("ok"));
+
+    pacing_task.abort();
+    upstream_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn closes_clients_that_do_not_finish_headers_before_the_deadline() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_addr =

@@ -51,6 +51,82 @@ type ProxyClient = Client<UpstreamConnector, ProxyBody>;
 #[derive(Clone, Copy)]
 struct ResponseBodyDeadline(Instant);
 
+#[derive(Clone, Default)]
+struct Http1ResponseDeadlines {
+    state: Arc<Mutex<Http1ResponseDeadlineState>>,
+}
+
+#[derive(Default)]
+struct Http1ResponseDeadlineState {
+    deadline: Option<Instant>,
+    active_bodies: usize,
+    completed_bodies: usize,
+}
+
+impl Http1ResponseDeadlines {
+    fn arm(&self, deadline: Instant) -> Http1ResponseDeadlineGuard {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.deadline = Some(
+            state
+                .deadline
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+        state.active_bodies += 1;
+        Http1ResponseDeadlineGuard {
+            deadlines: self.clone(),
+            completed: false,
+        }
+    }
+
+    fn current(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deadline
+    }
+
+    fn body_completed(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.completed_bodies += 1;
+    }
+
+    fn clear_flushed(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active_bodies > 0 && state.active_bodies == state.completed_bodies {
+            *state = Http1ResponseDeadlineState::default();
+        }
+    }
+}
+
+struct Http1ResponseDeadlineGuard {
+    deadlines: Http1ResponseDeadlines,
+    completed: bool,
+}
+
+impl Http1ResponseDeadlineGuard {
+    fn complete(&mut self) {
+        if !self.completed {
+            self.deadlines.body_completed();
+            self.completed = true;
+        }
+    }
+}
+
+impl Drop for Http1ResponseDeadlineGuard {
+    fn drop(&mut self) {
+        self.complete();
+    }
+}
+
 #[derive(Clone)]
 struct RequestPermitLease {
     permit: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
@@ -391,12 +467,24 @@ async fn serve_http<I>(
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let io = TokioIo::new(WriteTimeoutIo::new(
-        stream,
-        Duration::from_millis(state.config.limits.downstream_write_timeout_ms),
-    ));
+    let response_deadlines = Http1ResponseDeadlines::default();
+    let io = TokioIo::new(
+        WriteTimeoutIo::new(
+            stream,
+            Duration::from_millis(state.config.limits.downstream_write_timeout_ms),
+        )
+        .with_response_deadlines(response_deadlines.clone()),
+    );
     let service_state = state.clone();
-    let service = service_fn(move |request| forward(request, service_state.clone(), false));
+    let service = service_fn(move |request| {
+        let service_state = service_state.clone();
+        let response_deadlines = response_deadlines.clone();
+        async move {
+            forward(request, service_state, false)
+                .await
+                .map(|response| enforce_http1_response_deadline(response, response_deadlines))
+        }
+    });
     let limits = state.config.limits.clone();
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -1011,6 +1099,9 @@ struct WriteTimeoutIo<T> {
     inner: T,
     timeout: Duration,
     deadline: Option<Pin<Box<Sleep>>>,
+    response_deadlines: Option<Http1ResponseDeadlines>,
+    response_deadline: Option<Instant>,
+    response_sleep: Option<Pin<Box<Sleep>>>,
 }
 
 impl<T> WriteTimeoutIo<T> {
@@ -1019,6 +1110,44 @@ impl<T> WriteTimeoutIo<T> {
             inner,
             timeout,
             deadline: None,
+            response_deadlines: None,
+            response_deadline: None,
+            response_sleep: None,
+        }
+    }
+
+    fn with_response_deadlines(mut self, response_deadlines: Http1ResponseDeadlines) -> Self {
+        self.response_deadlines = Some(response_deadlines);
+        self
+    }
+
+    fn poll_response_timeout(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
+        let response_deadline = self
+            .response_deadlines
+            .as_ref()
+            .and_then(Http1ResponseDeadlines::current);
+        if response_deadline != self.response_deadline {
+            self.response_deadline = response_deadline;
+            self.response_sleep =
+                response_deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline)));
+        }
+        if self
+            .response_sleep
+            .as_mut()
+            .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
+        {
+            Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "response body total timeout",
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn clear_flushed_response(&self) {
+        if let Some(response_deadlines) = &self.response_deadlines {
+            response_deadlines.clear_flushed();
         }
     }
 
@@ -1053,6 +1182,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutIo<T> {
         cx: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let Some(error) = self.poll_response_timeout(cx) {
+            return Poll::Ready(Err(error));
+        }
         match Pin::new(&mut self.inner).poll_write(cx, buffer) {
             Poll::Ready(Ok(written)) => {
                 if written > 0 {
@@ -1069,9 +1201,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutIo<T> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(error) = self.poll_response_timeout(cx) {
+            return Poll::Ready(Err(error));
+        }
         match Pin::new(&mut self.inner).poll_flush(cx) {
             Poll::Ready(Ok(())) => {
                 self.deadline = None;
+                self.clear_flushed_response();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
@@ -1083,9 +1219,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutIo<T> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(error) = self.poll_response_timeout(cx) {
+            return Poll::Ready(Err(error));
+        }
         match Pin::new(&mut self.inner).poll_shutdown(cx) {
             Poll::Ready(Ok(())) => {
                 self.deadline = None;
+                self.clear_flushed_response();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
@@ -1095,6 +1235,60 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutIo<T> {
             Poll::Pending => self.poll_write_timeout(cx),
         }
     }
+}
+
+struct Http1ResponseBody<B> {
+    inner: Pin<Box<B>>,
+    deadline: Http1ResponseDeadlineGuard,
+}
+
+impl<B> Http1ResponseBody<B> {
+    fn new(inner: B, deadline: Http1ResponseDeadlineGuard) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            deadline,
+        }
+    }
+}
+
+impl<B> Unpin for Http1ResponseBody<B> {}
+
+impl<B> Body for Http1ResponseBody<B>
+where
+    B: Body,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(None) => {
+                this.deadline.complete();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.deadline.complete();
+                Poll::Ready(Some(Err(error)))
+            }
+            result => result,
+        }
+    }
+}
+
+fn enforce_http1_response_deadline(
+    response: Response<ProxyBody>,
+    response_deadlines: Http1ResponseDeadlines,
+) -> Response<ProxyBody> {
+    let Some(deadline) = response.extensions().get::<ResponseBodyDeadline>().copied() else {
+        return response;
+    };
+    let (parts, body) = response.into_parts();
+    let body = Http1ResponseBody::new(body, response_deadlines.arm(deadline.0)).boxed_unsync();
+    Response::from_parts(parts, body)
 }
 
 async fn forward<B>(

@@ -1467,13 +1467,13 @@ fn strip_untrusted_forwarding_headers(headers: &mut http::HeaderMap) {
 fn is_untrusted_forwarding_header(name: &HeaderName) -> bool {
     let name = name.as_str();
     if name
-        .split(|character| character == '-' || character == '_')
+        .split(['-', '_'])
         .any(|component| component.starts_with("forwarded"))
     {
         return true;
     }
 
-    let mut components = name.rsplit(|character| character == '-' || character == '_');
+    let mut components = name.rsplit(['-', '_']);
     let last = components.next().unwrap_or_default();
     if matches!(
         last,
